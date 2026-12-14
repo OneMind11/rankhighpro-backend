@@ -1068,7 +1068,11 @@ async function sendMagicLinkEmail(email, link) {
       from: process.env.RESEND_FROM_EMAIL || 'RankHighPro <onboarding@resend.dev>',
       to: email,
       subject: 'Your RankHighPro login link',
-      html: `<p>Click below to log in. This link expires in 15 minutes.</p><p><a href="${link}">${link}</a></p>`,
+      html: `<div style="font-family:Arial,Helvetica,sans-serif; max-width:520px; margin:0 auto; padding:20px; color:#12212E;">
+        <p style="font-size:16px; line-height:1.6; margin:0 0 18px;">Tap the button below to log in to your RankHighPro dashboard. This link works once and expires in 15 minutes.</p>
+        <p style="margin:0 0 18px;"><a href="${link}" style="display:inline-block; background:#F04800; color:#ffffff; text-decoration:none; font-weight:bold; font-size:16px; padding:14px 26px; border-radius:10px;">Log in to my dashboard</a></p>
+        <p style="font-size:13px; line-height:1.5; color:#666; margin:0;">Button not working? Copy this link into your browser:<br><a href="${link}" style="color:#F04800; word-break:break-all;">${link}</a></p>
+      </div>`,
     }),
   });
 }
@@ -1493,6 +1497,16 @@ app.post(
               } catch (capiErr) {
                 console.error('Meta CAPI StartTrial failed:', capiErr.message);
               }
+            }
+            if (plan && plan !== 'fullservice' && PLANS[plan]) {
+              let welcomeTrialEnd = null;
+              try {
+                if (session.subscription) {
+                  const wSub = await stripe.subscriptions.retrieve(session.subscription);
+                  if (wSub && wSub.status === 'trialing') welcomeTrialEnd = wSub.trial_end || null;
+                }
+              } catch (e) { /* the email still goes out, just without the trial date */ }
+              sendPlanWelcome(email, plan, welcomeTrialEnd).catch((e) => console.error('plan welcome error:', e.message));
             }
             if (plan === 'fullservice') {
               onManagedSignup(upsertResult.rows[0].id, email).catch((e) => console.error('onManagedSignup error:', e.message));
@@ -10915,6 +10929,54 @@ function managedWelcomeEmailHtml() {
       <p style="font-size:15px; line-height:1.6; color:#333; margin:14px 0 0;">Welcome aboard,<br>The RankHighPro Team</p>
     </td></tr>
   </table></div>`;
+}
+
+// Welcome email for Watch, Grow and Pro. The big button is a one-time
+// login link (good for 48 hours) so a new customer lands straight in their
+// dashboard without typing anything.
+async function sendPlanWelcome(email, plan, trialEndUnix) {
+  try {
+    const token = crypto.randomBytes(32).toString('hex');
+    await pool.query(
+      `INSERT INTO magic_tokens (email, token, expires_at) VALUES ($1, $2, $3)`,
+      [email, token, new Date(Date.now() + 48 * 60 * 60 * 1000)]
+    );
+    const loginLink = `${BACKEND_URL}/api/auth/verify?token=${token}`;
+    const dash = `${FRONTEND_URL}/dashboard.html`;
+    const planName = (PLANS[plan] && PLANS[plan].name.replace('RankHighPro ', '')) || 'RankHighPro';
+    const trialLine = trialEndUnix
+      ? `<p style="font-size:16px; line-height:1.6; color:#333; margin:0 0 10px;">Your 7-day free trial is on. You won't be charged until <strong>${new Date(trialEndUnix * 1000).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</strong>, and you can cancel any time before then from your dashboard.</p>`
+      : '';
+    const step = (n, title, body) => `
+      <tr><td style="padding:12px 0; border-bottom:1px solid #eee; font-family:Arial,Helvetica,sans-serif;">
+        <div style="font-size:13px; font-weight:bold; color:#F04800; text-transform:uppercase; letter-spacing:0.05em;">Step ${n}</div>
+        <div style="font-size:17px; font-weight:bold; color:#12212E; margin:2px 0 4px;">${title}</div>
+        <div style="font-size:15px; line-height:1.6; color:#333;">${body}</div>
+      </td></tr>`;
+    const html = `
+    <div style="background:#f6f1e4; padding:20px 0;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px; margin:0 auto; background:#ffffff; border-radius:12px; padding:24px;">
+      <tr><td style="font-family:Arial,Helvetica,sans-serif;">
+        <div style="font-size:24px; font-weight:bold; color:#12212E; margin-bottom:8px;">Welcome to RankHighPro ${htmlEsc(planName)}</div>
+        <p style="font-size:16px; line-height:1.6; color:#333; margin:0 0 10px;">You're in. Tap the button below to open your dashboard. No password needed.</p>
+        ${trialLine}
+        <p style="margin:18px 0 8px;"><a href="${loginLink}" style="display:inline-block; background:#F04800; color:#ffffff; text-decoration:none; font-weight:bold; font-size:17px; padding:15px 28px; border-radius:10px;">Open my dashboard</a></p>
+        <p style="font-size:13px; line-height:1.5; color:#666; margin:0 0 6px;">This button logs you in once and works for 48 hours. After that, go to <a href="${dash}" style="color:#F04800;">rankhighpro.com/dashboard</a>, type this email, and we'll send a fresh login link.</p>
+      </td></tr>
+      ${step(1, 'Add your business', 'On your dashboard, type your business name exactly as it shows on Google, plus your city and state.')}
+      ${step(2, 'Tell us what to write about', 'Fill in the box that asks what you want more of, for example "office cleaning" or "church cleaning". Everything we write follows it.')}
+      ${step(3, 'Follow the numbered steps', 'Every card on your dashboard is numbered. Work through them in order and we will show you exactly what to fix to pass the businesses ranking above you.')}
+      <tr><td style="font-family:Arial,Helvetica,sans-serif; padding-top:14px;">
+        <p style="font-size:15px; line-height:1.6; color:#333; margin:0;">Questions? Just reply to this email, or send us a message from your dashboard.</p>
+        <p style="font-size:15px; line-height:1.6; color:#333; margin:14px 0 0;">Welcome aboard,<br>The RankHighPro Team</p>
+        <p style="margin:16px 0 0;"><a href="${FRONTEND_URL}" style="font-size:13px; color:#999;">rankhighpro.com</a></p>
+      </td></tr>
+    </table></div>`;
+    return sendCustomerEmail({ to: email, subject: `Welcome to RankHighPro ${planName}: open your dashboard`, html });
+  } catch (err) {
+    console.error('plan welcome email failed:', err.message);
+    return false;
+  }
 }
 
 async function sendManagedWelcome(email) {
