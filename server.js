@@ -1485,6 +1485,15 @@ app.post(
             } catch (trialErr) {
               console.error('trial end lookup failed:', trialErr.message);
             }
+            // Meta Conversions API: StartTrial (same event_id as the browser pixel).
+            if (process.env.META_CAPI_TOKEN && session.subscription) {
+              try {
+                const capiSub = await stripe.subscriptions.retrieve(session.subscription);
+                await metaSendStartTrial(session, capiSub, upsertResult.rows[0].id);
+              } catch (capiErr) {
+                console.error('Meta CAPI StartTrial failed:', capiErr.message);
+              }
+            }
             if (plan === 'fullservice') {
               onManagedSignup(upsertResult.rows[0].id, email).catch((e) => console.error('onManagedSignup error:', e.message));
             }
@@ -1529,12 +1538,20 @@ app.post(
           }
           break;
         }
+        case 'invoice.paid': {
+          // Only used for the Meta Subscribe event (the rest of the
+          // paid-invoice work runs on invoice.payment_succeeded).
+          await metaSendSubscribeForInvoice(event.data.object);
+          break;
+        }
+
         case 'invoice.payment_succeeded': {
           // Pays the affiliate's recurring commission, if this customer was
           // referred. Runs on EVERY successful invoice, including the
           // first one after a trial — see AFFILIATE_PROGRAM's comment for
           // why that's the intended behavior, not a bug.
           const invoice = event.data.object;
+          await metaSendSubscribeForInvoice(invoice);
           const amountPaidCents = invoice.amount_paid || 0;
           if (amountPaidCents > 0) {
             // A real payment means the free trial is over: video ads unlock.
@@ -3335,6 +3352,292 @@ async function checkFeatureAllowed(customerId, feature) {
 // Fully Managed By Us — those are the customer-facing display names only
 // (see TIER_DISPLAY_NAMES); the plan key stays the same in Stripe/DB.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// META CONVERSIONS API (server-side tracking)
+// Sends the same events as the browser pixel, with the SAME event_name and
+// event_id, so Meta counts each one once. Needs Railway variables:
+//   META_CAPI_TOKEN       (from Events Manager; never put it anywhere else)
+//   META_PIXEL_ID         (optional, defaults to 316549865562416)
+//   META_API_VERSION      (optional, defaults to v26.0)
+//   META_TEST_EVENT_CODE  (only while testing in Events Manager > Test events;
+//                          delete it for production)
+// Without META_CAPI_TOKEN nothing is sent, so the site keeps working.
+// ---------------------------------------------------------------------------
+const META_PIXEL_ID = process.env.META_PIXEL_ID || '316549865562416';
+const META_API_VERSION = process.env.META_API_VERSION || 'v26.0';
+
+function metaHash(value) {
+  if (value === undefined || value === null) return undefined;
+  const v = String(value).trim().toLowerCase();
+  if (!v) return undefined;
+  return crypto.createHash('sha256').update(v).digest('hex');
+}
+
+// Normalise each field the way Meta asks before hashing.
+function metaUserData(u = {}) {
+  const out = {};
+  const put = (key, raw, clean) => {
+    if (raw === undefined || raw === null || raw === '') return;
+    const v = clean ? clean(String(raw)) : String(raw);
+    const h = metaHash(v);
+    if (h) out[key] = [h];
+  };
+  put('em', u.email, (s) => s.trim().toLowerCase());
+  put('ph', u.phone, (s) => {
+    let d = s.replace(/\D/g, '');
+    if (d.length === 10) d = '1' + d; // US numbers without a country code
+    return d;
+  });
+  put('fn', u.firstName, (s) => s.trim().toLowerCase().replace(/[^\p{L}]/gu, ''));
+  put('ln', u.lastName, (s) => s.trim().toLowerCase().replace(/[^\p{L}]/gu, ''));
+  put('ct', u.city, (s) => s.trim().toLowerCase().replace(/[^a-z]/g, ''));
+  put('st', u.state, (s) => s.trim().toLowerCase().replace(/[^a-z]/g, '').slice(0, 2));
+  put('zp', u.zip, (s) => s.trim().toLowerCase().replace(/\s/g, '').slice(0, 5));
+  put('country', u.country, (s) => s.trim().toLowerCase().replace(/[^a-z]/g, '').slice(0, 2));
+  put('external_id', u.externalId, (s) => s.trim());
+  if (u.ip) out.client_ip_address = String(u.ip);
+  if (u.userAgent) out.client_user_agent = String(u.userAgent);
+  if (u.fbp) out.fbp = String(u.fbp);
+  if (u.fbc) out.fbc = String(u.fbc);
+  return out;
+}
+
+// The visitor's real IP (Railway puts it first in x-forwarded-for).
+function metaClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.ip || undefined;
+}
+
+// fbc from the _fbc cookie, or built from an fbclid if the cookie is missing.
+function metaFbc(fbc, fbclid) {
+  if (fbc && /^fb\.\d\.\d+\..+/.test(String(fbc))) return String(fbc).slice(0, 400);
+  if (fbclid && /^[A-Za-z0-9_-]{10,}$/.test(String(fbclid))) return `fb.1.${Date.now()}.${String(fbclid).slice(0, 300)}`;
+  return undefined;
+}
+
+// Remember which server events already went out, so a webhook that Stripe
+// sends twice (or invoice.paid AND invoice.payment_succeeded) can't send a
+// second copy.
+async function metaClaimEvent(eventId) {
+  await pool.query(`CREATE TABLE IF NOT EXISTS meta_capi_events (
+    event_id TEXT PRIMARY KEY,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  const r = await pool.query(
+    `INSERT INTO meta_capi_events (event_id) VALUES ($1) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+    [eventId]
+  );
+  return r.rows.length > 0;
+}
+async function metaReleaseEvent(eventId) {
+  await pool.query(`DELETE FROM meta_capi_events WHERE event_id = $1`, [eventId]).catch(() => {});
+}
+
+async function sendMetaEvent({ eventName, eventId, eventTime, eventSourceUrl, user, customData }) {
+  const token = process.env.META_CAPI_TOKEN;
+  if (!token) return { skipped: true };
+  if (!(await metaClaimEvent(`${eventName}:${eventId}`))) return { duplicate: true };
+  const body = {
+    data: [{
+      event_name: eventName,
+      event_time: eventTime || Math.floor(Date.now() / 1000),
+      event_id: eventId,
+      action_source: 'website',
+      event_source_url: eventSourceUrl || 'https://rankhighpro.com/',
+      user_data: metaUserData(user),
+      custom_data: customData || {},
+    }],
+  };
+  if (process.env.META_TEST_EVENT_CODE) body.test_event_code = process.env.META_TEST_EVENT_CODE;
+  try {
+    // The token rides in the request body (not the URL), so it never shows
+    // up in any URL log.
+    const response = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${META_PIXEL_ID}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, access_token: token }),
+    });
+    const data = await response.json().catch(() => ({}));
+    // Log only what helps debugging: never the token or personal data.
+    if (response.ok) {
+      console.log(`Meta CAPI ${eventName} ${eventId}: events_received=${data.events_received} fbtrace_id=${data.fbtrace_id}${body.test_event_code ? ' (test)' : ''}`);
+      return { ok: true, eventsReceived: data.events_received };
+    }
+    console.error(`Meta CAPI ${eventName} ${eventId} failed: status=${response.status} message=${data?.error?.message || 'unknown'} fbtrace_id=${data?.error?.fbtrace_id || ''}`);
+    await metaReleaseEvent(`${eventName}:${eventId}`);
+    return { ok: false };
+  } catch (err) {
+    console.error(`Meta CAPI ${eventName} ${eventId} failed: ${err.message}`);
+    await metaReleaseEvent(`${eventName}:${eventId}`);
+    return { ok: false };
+  }
+}
+
+// What we saved about the visitor at checkout (Stripe subscription
+// metadata), so later server events can be matched to them.
+function metaVisitorFromSubscription(sub) {
+  const m = (sub && sub.metadata) || {};
+  return {
+    ip: m.meta_ip || undefined,
+    userAgent: m.meta_ua || undefined,
+    fbp: m.meta_fbp || undefined,
+    fbc: m.meta_fbc || undefined,
+    url: m.meta_url || undefined,
+  };
+}
+
+function metaNameParts(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return {};
+  return { firstName: parts[0], lastName: parts.length > 1 ? parts[parts.length - 1] : undefined };
+}
+
+// StartTrial for a Watch/Grow/Pro trial, sent from checkout.session.completed.
+async function metaSendStartTrial(session, sub, customerId) {
+  if (!sub || sub.status !== 'trialing') return;
+  const plan = session.metadata?.plan || planFromStripeSubscription(sub);
+  if (!PLANS[plan]) return;
+  const price = PLANS[plan].amountCents / 100;
+  const visitor = metaVisitorFromSubscription(sub);
+  const d = session.customer_details || {};
+  const addr = d.address || {};
+  await sendMetaEvent({
+    eventName: 'StartTrial',
+    eventId: `trial_${sub.id}`,
+    eventTime: session.created || undefined,
+    eventSourceUrl: visitor.url,
+    user: {
+      email: d.email || session.customer_email,
+      phone: d.phone,
+      ...metaNameParts(d.name),
+      city: addr.city, state: addr.state, zip: addr.postal_code, country: addr.country,
+      externalId: customerId,
+      ip: visitor.ip, userAgent: visitor.userAgent, fbp: visitor.fbp, fbc: visitor.fbc,
+    },
+    customData: { value: price, currency: 'USD', predicted_ltv: price * 12 },
+  });
+}
+
+// Subscribe on the subscription's FIRST paid invoice only (Fully Managed at
+// checkout, or a trial turning into a paying customer). Never on renewals
+// or retries.
+async function metaSendSubscribeForInvoice(invoice) {
+  try {
+    if (!process.env.META_CAPI_TOKEN) return;
+    const amount = invoice.amount_paid || 0;
+    // Newer Stripe versions keep the subscription under invoice.parent.
+    const rawSub = invoice.subscription || invoice.parent?.subscription_details?.subscription;
+    const subscriptionId = typeof rawSub === 'string' ? rawSub : rawSub?.id;
+    if (amount <= 0 || !subscriptionId) return;
+    // Is this the first invoice on this subscription that actually charged money?
+    const paid = await stripe.invoices.list({ subscription: subscriptionId, status: 'paid', limit: 10 });
+    const charged = (paid.data || []).filter((i) => (i.amount_paid || 0) > 0);
+    if (charged.length !== 1 || charged[0].id !== invoice.id) return;
+    const sub = await stripe.subscriptions.retrieve(subscriptionId);
+    const visitor = metaVisitorFromSubscription(sub);
+    const cust = await pool.query(`SELECT id FROM customers WHERE stripe_customer_id = $1`, [invoice.customer]);
+    const addr = invoice.customer_address || {};
+    await sendMetaEvent({
+      eventName: 'Subscribe',
+      eventId: `sub_${subscriptionId}`,
+      eventTime: invoice.status_transitions?.paid_at || undefined,
+      eventSourceUrl: visitor.url,
+      user: {
+        email: invoice.customer_email,
+        phone: invoice.customer_phone,
+        ...metaNameParts(invoice.customer_name),
+        city: addr.city, state: addr.state, zip: addr.postal_code, country: addr.country,
+        externalId: cust.rows[0]?.id,
+        ip: visitor.ip, userAgent: visitor.userAgent, fbp: visitor.fbp, fbc: visitor.fbc,
+      },
+      customData: { value: amount / 100, currency: 'USD' },
+    });
+  } catch (err) {
+    console.error('Meta CAPI Subscribe check failed:', err.message);
+  }
+}
+
+function metaCheckoutMetadata(req) {
+  const b = req.body || {};
+  const m = {};
+  const ip = metaClientIp(req);
+  if (ip) m.meta_ip = String(ip).slice(0, 100);
+  if (req.headers['user-agent']) m.meta_ua = String(req.headers['user-agent']).slice(0, 490);
+  if (b.fbp) m.meta_fbp = String(b.fbp).slice(0, 200);
+  const fbc = metaFbc(b.fbc, b.fbclid);
+  if (fbc) m.meta_fbc = fbc.slice(0, 490);
+  if (b.pageUrl && /^https:\/\/(www\.)?rankhighpro\.com\//.test(String(b.pageUrl))) m.meta_url = String(b.pageUrl).slice(0, 490);
+  return m;
+}
+
+// POST /api/meta/lead — the homepage calls this right after the browser
+// pixel's Lead, with the same event id, when free audit results load.
+const metaLeadHits = new Map();
+app.post('/api/meta/lead', async (req, res) => {
+  try {
+    const eventId = String(req.body?.eventId || '');
+    if (!/^lead_[A-Za-z0-9-]{6,60}$/.test(eventId)) return res.status(400).json({ ok: false });
+    // Light limit: 20 leads per IP per hour is plenty for real visitors.
+    const ip = metaClientIp(req) || 'unknown';
+    const now = Date.now();
+    const hits = (metaLeadHits.get(ip) || []).filter((t) => now - t < 3600000);
+    if (hits.length >= 20) return res.status(429).json({ ok: false });
+    hits.push(now); metaLeadHits.set(ip, hits);
+
+    const loc = String(req.body?.location || '');
+    const [cityPart, statePart] = loc.split(',').map((s) => (s || '').trim());
+    const pageUrl = String(req.body?.url || '');
+    await sendMetaEvent({
+      eventName: 'Lead',
+      eventId,
+      eventSourceUrl: /^https:\/\/(www\.)?rankhighpro\.com\//.test(pageUrl) ? pageUrl.slice(0, 500) : 'https://rankhighpro.com/',
+      user: {
+        city: cityPart,
+        state: statePart && statePart.length === 2 ? statePart : undefined,
+        country: 'us',
+        ip,
+        userAgent: req.headers['user-agent'],
+        fbp: req.body?.fbp ? String(req.body.fbp).slice(0, 200) : undefined,
+        fbc: metaFbc(req.body?.fbc, req.body?.fbclid),
+      },
+      customData: { content_name: 'Free Audit' },
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Meta lead error:', err.message);
+    res.json({ ok: false });
+  }
+});
+
+// GET /api/checkout-session/:id — lets success.html confirm a checkout is
+// real before it tells the Meta Pixel. Only answers for completed Stripe
+// checkouts, and only says what the pixel needs: the plan, its monthly
+// price, the subscription id, and whether it started as a free trial.
+app.get('/api/checkout-session/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    if (!/^cs_(test|live)_[A-Za-z0-9]+$/.test(id)) return res.status(400).json({ valid: false });
+    const session = await stripe.checkout.sessions.retrieve(id);
+    if (!session || session.status !== 'complete' || session.mode !== 'subscription' || !session.subscription) {
+      return res.json({ valid: false });
+    }
+    const subscriptionId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
+    const sub = await stripe.subscriptions.retrieve(subscriptionId);
+    const plan = (session.metadata && session.metadata.plan) || planFromStripeSubscription(sub);
+    if (!PLANS[plan]) return res.json({ valid: false });
+    res.json({
+      valid: true,
+      plan,
+      monthlyPrice: PLANS[plan].amountCents / 100,
+      subscriptionId,
+      trial: sub.status === 'trialing',
+    });
+  } catch (err) {
+    console.error('checkout-session lookup failed:', err.message);
+    res.json({ valid: false });
+  }
+});
+
 app.post('/api/create-checkout-session', async (req, res) => {
   try {
     const { plan, email, referralCode } = req.body;
@@ -3387,8 +3690,11 @@ app.post('/api/create-checkout-session', async (req, res) => {
       // Fully Managed By Us is white-glove, hands-on work on our end from
       // day one — no free trial on that tier. Every other tier keeps the
       // standard 7-day trial.
-      subscription_data: plan === 'fullservice' ? {} : {
-        trial_period_days: 7,
+      subscription_data: {
+        ...(plan === 'fullservice' ? {} : { trial_period_days: 7 }),
+        // Saved for Meta Conversions API events that happen later (a trial
+        // turning into a paid plan), when the visitor isn't on the site.
+        metadata: metaCheckoutMetadata(req),
       },
       line_items: [
         {
