@@ -12632,8 +12632,9 @@ function cleanKeyword(k) {
   return String(k || '').replace(/["<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
 }
 
-// One regular Google search (not the map), up to 100 results deep. Returns
-// where the site shows up, or position null if it's not in the top 100.
+// One regular Google search (not the map), up to 30 results deep (Google
+// stopped showing page 4+ to signed-out searches on 2026-12-16, so 30 is the
+// most anyone can check). Position null means not in the top 30.
 async function runWebsiteRankCheck(keyword, area, domain) {
   if (!process.env.DATAFORSEO_LOGIN || !process.env.DATAFORSEO_PASSWORD) throw new Error('Rank checking is not set up on the server.');
   const auth = Buffer.from(`${process.env.DATAFORSEO_LOGIN}:${process.env.DATAFORSEO_PASSWORD}`).toString('base64');
@@ -12641,7 +12642,7 @@ async function runWebsiteRankCheck(keyword, area, domain) {
     const r = await fetch('https://api.dataforseo.com/v3/serp/google/organic/live/advanced', {
       method: 'POST',
       headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify([{ keyword, location_name: locationName, language_code: 'en', device: 'desktop', depth: 100 }]),
+      body: JSON.stringify([{ keyword, location_name: locationName, language_code: 'en', device: 'desktop', depth: 30 }]),
       signal: timeoutSignal(60000),
     });
     const data = await r.json().catch(() => ({}));
@@ -12882,7 +12883,7 @@ app.post('/api/websites/:id/plan', requireAuth, async (req, res) => {
     let scan = '';
     try { scan = await scanWebsite(site.website_url); } catch (e) { scan = `The website could not be read just now (${e.message}).`; }
     const kws = (await pool.query(`SELECT keyword, position, checked_count FROM website_keywords WHERE website_id = $1`, [site.id])).rows;
-    const ranks = kws.map((k) => `- "${k.keyword}": ${k.position ? `#${k.position} on Google` : (k.checked_count != null ? 'not in the top 100' : 'not checked yet')}`).join('\n');
+    const ranks = kws.map((k) => `- "${k.keyword}": ${k.position ? `#${k.position} on Google` : (k.checked_count != null ? 'not in the top 30' : 'not checked yet')}`).join('\n');
 
     const system = 'You are a senior marketing strategist for small and online businesses. The owner has no marketing knowledge, so you write in plain, friendly words with no jargon, and every step is something they can actually do this week. You only use facts you are given and never invent numbers, reviews, awards or results.';
     const prompt = `Business: ${site.business_name || site.domain}
