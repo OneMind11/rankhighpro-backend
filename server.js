@@ -2805,7 +2805,7 @@ app.patch('/api/tracked-listings/:id/social-links', requireAuth, async (req, res
 // check only ever shows THAT platform's paste-in instructions instead of
 // dumping all five at once.
 // ---------------------------------------------------------------------------
-const VALID_WEBSITE_BUILDERS = ['wordpress', 'wix', 'squarespace', 'shopify', 'custom'];
+const VALID_WEBSITE_BUILDERS = ['wordpress', 'wix', 'squarespace', 'shopify', 'godaddy', 'ai_builder', 'someone_else', 'custom'];
 app.patch('/api/tracked-listings/:id/website-builder', requireAuth, async (req, res) => {
   try {
     const { websiteBuilder } = req.body;
@@ -4418,6 +4418,189 @@ function generateWebsiteFixSteps() {
 2. Paste the snippet directly before the closing </head> tag.
 3. To edit your title/meta description: find the <title> tag and the <meta name="description"> tag near the top of the file and update the text inside them directly.`,
   };
+}
+
+// ---------------------------------------------------------------------------
+// WEBSITE FIX PACKAGE
+// Everything the customer needs in ONE copy: the exact new page title, the
+// exact new description and (if missing) the business code, plus plain
+// step-by-step directions for the platform they built their site on. They
+// copy it once and paste each piece where it says, or hand the whole thing
+// to whoever built their site (or to an AI builder's chat).
+// ---------------------------------------------------------------------------
+function titleCaseWords(text) {
+  const small = new Set(['in', 'of', 'and', 'or', 'for', 'the', 'a', 'an', 'to', 'at', 'on', 'by']);
+  return String(text || '').trim().split(/\s+/).map((w, i) => {
+    const lw = w.toLowerCase();
+    if (i > 0 && small.has(lw)) return lw;
+    if (/^[a-z]{2}$/i.test(w) && i > 0 && /^(fl|al|ga|tx|ca|az|ny|nc|sc|tn|la|ms|co|nv|ut|wa|or|oh|mi|pa|nj|va|md|ma|ct|ky|in|il|wi|mn|mo|ok|ks|ne|ia|ar|nm|id|mt|wy|nd|sd|me|nh|vt|ri|de|wv|ak|hi)$/i.test(w)) return w.toUpperCase();
+    return lw.charAt(0).toUpperCase() + lw.slice(1);
+  }).join(' ');
+}
+
+function suggestWebsiteTitleAndDescription(listing) {
+  const keyword = String(listing.keyword || '').trim();
+  const kw = titleCaseWords(keyword);
+  const fullName = String(listing.business_name || '').trim();
+  // "Ty's Cleaning Service - Destin Florida" -> "Ty's Cleaning Service"
+  const shortName = fullName.split(/\s+[-|–]\s+/)[0] || fullName;
+  let title = kw && shortName ? `${kw} | ${shortName}` : (kw || shortName);
+  if (title.length > 65) title = kw || shortName;
+
+  const focus = String(listing.keyword_focus || '').trim().replace(/[.\s]+$/, '');
+  const opener = kw ? `Looking for ${kw}? ` : '';
+  const ending = ' Call today for a free quote.';
+  let description = `${opener}${shortName} is here to help.`;
+  if (focus) {
+    const withFocus = `${opener}${shortName} specializes in ${focus}.`;
+    if ((withFocus + ending).length <= 160) description = withFocus;
+  }
+  if ((description + ending).length <= 160) description += ending;
+  return { title, description };
+}
+
+const WEBSITE_PLACE_STEPS = {
+  wordpress: {
+    name: 'WordPress',
+    title: [
+      'Log in to your WordPress dashboard and click Pages, then open your homepage.',
+      'Scroll down to the SEO box (it is called Yoast SEO or Rank Math, depending on what you have).',
+      'Paste the NEW PAGE TITLE into "SEO title" and the NEW DESCRIPTION into "Meta description".',
+      'Click Update.',
+      'No SEO box? Install the free plugin "Yoast SEO" (Plugins, then Add New), then do the steps above.',
+    ],
+    code: [
+      'Install the free plugin "WPCode" (Plugins, then Add New, search WPCode, then Install and Activate).',
+      'Go to Code Snippets, then Header & Footer.',
+      'Paste the BUSINESS CODE into the "Header" box and click Save Changes.',
+    ],
+  },
+  wix: {
+    name: 'Wix',
+    title: [
+      'Open your Wix site in the Editor.',
+      'Click Pages & Menu on the left, then click the three dots next to your Home page, then SEO basics.',
+      'Paste the NEW PAGE TITLE into "Title tag" and the NEW DESCRIPTION into "Meta description".',
+      'Click Publish at the top right.',
+    ],
+    code: [
+      'In your Wix dashboard, go to Settings, then Custom Code (under Advanced).',
+      'Click "+ Add Custom Code" and paste the BUSINESS CODE.',
+      'Name it "Business info", choose "All pages", choose "Head", then click Apply.',
+    ],
+  },
+  squarespace: {
+    name: 'Squarespace',
+    title: [
+      'In Squarespace, go to Pages and hover over your homepage, then click the gear icon.',
+      'Open the SEO tab.',
+      'Paste the NEW PAGE TITLE into "SEO Title" and the NEW DESCRIPTION into "SEO Description".',
+      'Click Save.',
+    ],
+    code: [
+      'Go to Settings, then Developer Tools (on some sites: Settings, then Advanced), then Code Injection.',
+      'Paste the BUSINESS CODE into the "Header" box and click Save.',
+      'Note: Code Injection needs a Squarespace Business plan or higher.',
+    ],
+  },
+  shopify: {
+    name: 'Shopify',
+    title: [
+      'In Shopify, go to Online Store, then Preferences.',
+      'Paste the NEW PAGE TITLE into "Homepage title" and the NEW DESCRIPTION into "Homepage meta description".',
+      'Click Save.',
+    ],
+    code: [
+      'Go to Online Store, then Themes, click the three dots next to your theme, then Edit code.',
+      'Open the file "theme.liquid".',
+      'Find the line that says </head> and paste the BUSINESS CODE on the line right above it.',
+      'Click Save.',
+    ],
+  },
+  godaddy: {
+    name: 'GoDaddy Website Builder',
+    title: [
+      'In GoDaddy, open your website and click Edit Website.',
+      'Click Settings, then Search Engine Optimization (SEO).',
+      'Paste the NEW PAGE TITLE into the page title box and the NEW DESCRIPTION into the description box.',
+      'Click Publish.',
+    ],
+    code: [
+      'Click Settings, then Site-wide Code (it may be under Site Settings).',
+      'Paste the BUSINESS CODE into the "Head" or "Header code" box.',
+      'Click Publish.',
+    ],
+  },
+  custom: {
+    name: 'your website',
+    title: [
+      'Open your homepage file (usually index.html) in your website editor or hosting file manager.',
+      'Near the top, find the line that starts with <title> and replace the words between <title> and </title> with the NEW PAGE TITLE.',
+      'Find the line with <meta name="description" and replace the words inside content="..." with the NEW DESCRIPTION. If there is no such line, add this line under the title: <meta name="description" content="PASTE THE NEW DESCRIPTION HERE">',
+      'Save and upload the file.',
+    ],
+    code: [
+      'In the same file, find the line that says </head>.',
+      'Paste the BUSINESS CODE on the line right above it.',
+      'Save and upload the file.',
+    ],
+  },
+};
+
+function buildWebsiteFixPackage(listing, result, builder) {
+  const needTitle = !result.hasKeywordInTitle;
+  const needMeta = !result.hasKeywordInMeta;
+  const needCode = !result.hasLocalBusinessSchema;
+  if (!needTitle && !needMeta && !needCode) return null;
+
+  const { title, description } = suggestWebsiteTitleAndDescription(listing);
+  const code = needCode ? generateSchemaSnippet(listing) : null;
+  const site = listing.website_url || 'my website';
+  const lines = [];
+  const items = [];
+  if (needTitle) items.push(`NEW PAGE TITLE (copy exactly):\n${title}`);
+  if (needMeta) items.push(`NEW DESCRIPTION (copy exactly):\n${description}`);
+  if (needCode) items.push(`BUSINESS CODE (copy everything from <script to </script>):\n${code}`);
+
+  if (builder === 'ai_builder') {
+    const asks = [];
+    if (needTitle) asks.push(`- Set the homepage page title (the <title> tag) to exactly: ${title}`);
+    if (needMeta) asks.push(`- Set the homepage meta description to exactly: ${description}`);
+    if (needCode) asks.push(`- Add the code below inside the <head> of every page, exactly as written:\n${code}`);
+    lines.push(`Please update my website (${site}) for Google:`);
+    lines.push(...asks);
+    lines.push('Do not change anything else on the site. Then publish the changes.');
+    return { title, description, code, copyText: lines.join('\n') };
+  }
+
+  if (builder === 'someone_else') {
+    lines.push(`Hi, can you please make these updates to ${site} for Google? It should only take a few minutes.`);
+    lines.push('');
+    items.forEach((t) => { lines.push(t); lines.push(''); });
+    lines.push('Where they go:');
+    if (needTitle) lines.push('- The new page title goes in the homepage title (the <title> tag / SEO title).');
+    if (needMeta) lines.push('- The new description goes in the homepage meta description (SEO description).');
+    if (needCode) lines.push('- The business code goes inside the <head> of every page.');
+    lines.push('Please do not change anything else. Thank you!');
+    return { title, description, code, copyText: lines.join('\n') };
+  }
+
+  const steps = WEBSITE_PLACE_STEPS[builder] || WEBSITE_PLACE_STEPS.custom;
+  lines.push(`Website updates for ${site}`);
+  lines.push('');
+  items.forEach((t) => { lines.push(t); lines.push(''); });
+  if (needTitle || needMeta) {
+    lines.push(`WHERE TO PASTE THE TITLE AND DESCRIPTION ON ${steps.name.toUpperCase()}:`);
+    steps.title.forEach((t, i) => lines.push(`${i + 1}. ${t}`));
+    lines.push('');
+  }
+  if (needCode) {
+    lines.push(`WHERE TO PASTE THE BUSINESS CODE ON ${steps.name.toUpperCase()}:`);
+    steps.code.forEach((t, i) => lines.push(`${i + 1}. ${t}`));
+    lines.push('');
+  }
+  lines.push('If someone else built your website for you, just send them this whole message.');
+  return { title, description, code, copyText: lines.join('\n') };
 }
 
 // Builds a ready-to-paste LocalBusiness JSON-LD snippet from the info we
@@ -7915,6 +8098,7 @@ app.get('/api/schema-check/:listingId', requireAuth, async (req, res) => {
       metaDescription: result.metaDescription,
       suggestedSnippet: result.hasLocalBusinessSchema ? null : generateSchemaSnippet(listing),
       fixSteps: generateWebsiteFixSteps(),
+      fixPackage: listing.website_builder ? buildWebsiteFixPackage(listing, result, listing.website_builder) : null,
       websiteBuilder: listing.website_builder || null,
       fixInstructions: {
         schema: FIX_INSTRUCTIONS.missing_schema,
