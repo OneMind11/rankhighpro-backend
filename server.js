@@ -1062,6 +1062,13 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'active'
     );
     CREATE INDEX IF NOT EXISTS aether_sessions_listing_idx ON aether_sessions (tracked_listing_id, started_at DESC);
+    ALTER TABLE customers ADD COLUMN IF NOT EXISTS first_name TEXT;
+    CREATE TABLE IF NOT EXISTS aether_voice_usage (
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      month TEXT NOT NULL,
+      chars INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (customer_id, month)
+    );
     CREATE TABLE IF NOT EXISTS aether_log (
       id SERIAL PRIMARY KEY,
       customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
@@ -13504,7 +13511,7 @@ const AETHER_MAX_STEPS_PER_ROUND = 8;
 
 async function aetherOwnedListing(customerId, listingId) {
   const r = await pool.query(
-    `SELECT tl.*, c.plan, c.status AS customer_status, c.email
+    `SELECT tl.*, c.plan, c.status AS customer_status, c.email, c.first_name
        FROM tracked_listings tl JOIN customers c ON c.id = tl.customer_id
       WHERE tl.id = $1 AND tl.customer_id = $2`,
     [listingId, customerId]
@@ -13701,7 +13708,7 @@ This is ${round > 1 ? 'a follow-up round (they chose to keep going)' : "today's 
 Steps, in order:
 ${steps.map((s, i) => `${i + 1}. key=${s.key} | ${s.title} | ${s.why}`).join('\n')}
 
-Write JSON only: {"intro":"2 or 3 sentences greeting the owner by business name, saying what today's plan will do for their business and roughly how long it takes (${steps.reduce((a, s) => a + s.minutes, 0)} minutes)","why":{"<key>":"1 or 2 sentences for that step: what it does and how it helps THIS business get more customers, mentioning their type of work or area where natural"}}`;
+Write JSON only: {"intro":"2 sentences, with NO greeting (the page already says hi), saying what today's plan will do for their business and roughly how long it takes (${steps.reduce((a, s) => a + s.minutes, 0)} minutes)","why":{"<key>":"1 or 2 sentences for that step: what it does and how it helps THIS business get more customers, mentioning their type of work or area where natural"}}`;
     const out = await aiJson(system, prompt, 1500);
     const clean = (t, n) => String(t || '').replace(/\s+/g, ' ').trim().slice(0, n);
     const intro = clean(out && out.intro, 600) || fallbackIntro;
@@ -13781,10 +13788,92 @@ app.get('/api/aether/:listingId', requireAuth, async (req, res) => {
       const round = aetherPickRound(steps, new Set());
       preview = { count: round.length, minutes: round.reduce((a, s) => a + s.minutes, 0), first: round[0] ? round[0].title : null };
     }
-    res.json({ session: view, preview, businessName: listing.business_name });
+    res.json({ session: view, preview, businessName: listing.business_name, firstName: listing.first_name || null });
   } catch (err) {
     console.error('aether get error:', err.message);
     res.status(500).json({ error: 'Aether could not load right now.' });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// AETHER VOICE — OpenAI text-to-speech (voice "fable", laid-back delivery).
+// Billed to Ty's OpenAI account, roughly 1.5 cents per spoken minute.
+// Audio is cached in memory, so replaying the same words costs nothing,
+// and each plan has a monthly allowance (about 1,000 characters = 1 minute)
+// so one account can't run up the bill.
+// ---------------------------------------------------------------------------
+const AETHER_VOICE_CHARS_PER_MONTH = { watch: 60000, grow: 150000, managed: 300000, fullservice: 300000 };
+const AETHER_VOICE_INSTRUCTIONS = 'Voice: laid-back, mellow and effortlessly cool, like a surfer who is never in a rush. Tone: relaxed, warm and reassuring, keeping things light and friendly. Read the words exactly as written. Do not add slang. Steady, unhurried pace with natural pauses between sentences.';
+const aetherAudioCache = new Map(); // key -> Buffer, newest last
+function aetherCacheGet(key) {
+  const hit = aetherAudioCache.get(key);
+  if (hit) { aetherAudioCache.delete(key); aetherAudioCache.set(key, hit); }
+  return hit;
+}
+function aetherCachePut(key, buf) {
+  aetherAudioCache.set(key, buf);
+  while (aetherAudioCache.size > 300) aetherAudioCache.delete(aetherAudioCache.keys().next().value);
+}
+
+// POST /api/aether/speak  Body: { text } — returns an MP3 of Aether saying it.
+app.post('/api/aether/speak', requireAuth, async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').replace(/\s+/g, ' ').trim().slice(0, 1500);
+    if (!text) return res.status(400).json({ error: 'Nothing to say.' });
+    if (!process.env.OPENAI_API_KEY) return res.status(503).json({ error: 'Voice is not set up yet.' });
+    const { plan, status } = await getCustomerPlanStatus(req.customer.id);
+    if (status !== 'active' || !plan) return res.status(403).json({ error: 'Voice is available on an active plan.' });
+
+    const voice = process.env.AETHER_VOICE || 'fable';
+    const model = process.env.AETHER_TTS_MODEL || 'gpt-4o-mini-tts';
+    const key = crypto.createHash('sha256').update(`${model}|${voice}|${text}`).digest('hex');
+    let audio = aetherCacheGet(key);
+    if (!audio) {
+      const month = new Date().toISOString().slice(0, 7);
+      const used = await pool.query(`SELECT chars FROM aether_voice_usage WHERE customer_id = $1 AND month = $2`, [req.customer.id, month]);
+      const limit = AETHER_VOICE_CHARS_PER_MONTH[plan] || AETHER_VOICE_CHARS_PER_MONTH.watch;
+      if ((used.rows[0] ? used.rows[0].chars : 0) + text.length > limit) {
+        return res.status(429).json({ error: "You've used this month's voice time. Aether's text still works, and voice comes back on the 1st." });
+      }
+      const r = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, voice, input: text, instructions: AETHER_VOICE_INSTRUCTIONS, response_format: 'mp3' }),
+        signal: timeoutSignal(45000),
+      });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        console.error('aether speak error:', r.status, err && err.error && err.error.message);
+        return res.status(502).json({ error: 'Aether lost its voice for a moment. Try again.' });
+      }
+      audio = Buffer.from(await r.arrayBuffer());
+      aetherCachePut(key, audio);
+      await pool.query(
+        `INSERT INTO aether_voice_usage (customer_id, month, chars) VALUES ($1, $2, $3)
+         ON CONFLICT (customer_id, month) DO UPDATE SET chars = aether_voice_usage.chars + EXCLUDED.chars`,
+        [req.customer.id, month, text.length]
+      );
+    }
+    res.set('Content-Type', 'audio/mpeg');
+    res.set('Cache-Control', 'private, max-age=86400');
+    res.send(audio);
+  } catch (err) {
+    console.error('aether speak error:', err.message);
+    res.status(500).json({ error: 'Aether lost its voice for a moment. Try again.' });
+  }
+});
+
+// POST /api/aether/name  Body: { firstName } — what Aether calls the owner.
+app.post('/api/aether/name', requireAuth, async (req, res) => {
+  try {
+    const name = String(req.body?.firstName || '').replace(/[^\p{L}\p{M}' .-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (!name) return res.status(400).json({ error: 'Type the name you want me to call you.' });
+    await pool.query(`UPDATE customers SET first_name = $1 WHERE id = $2`, [name, req.customer.id]);
+    res.json({ firstName: name });
+  } catch (err) {
+    console.error('aether name error:', err.message);
+    res.status(500).json({ error: 'Could not save your name right now.' });
   }
 });
 
@@ -13800,7 +13889,19 @@ app.post('/api/aether/:listingId/start', requireAuth, async (req, res) => {
     );
     if (existing.rows[0]) return res.json({ session: aetherView(await aetherRefresh(existing.rows[0], listing)) });
 
-    const { steps, facts } = await aetherCandidates(listing);
+    const { steps: found, facts } = await aetherCandidates(listing);
+    // Anything skipped last time goes to the top of today's plan (if it
+    // still needs doing), marked "From yesterday". Unfinished steps come
+    // back on their own because they still need doing.
+    const prev = await pool.query(
+      `SELECT steps FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 ORDER BY started_at DESC LIMIT 1`,
+      [listing.id, req.customer.id]
+    );
+    const carryKeys = new Set(((prev.rows[0] && prev.rows[0].steps) || []).filter((x) => x.status === 'skipped').map((x) => x.key));
+    const steps = [
+      ...found.filter((x) => carryKeys.has(x.key)).map((x) => ({ ...x, carried: true })),
+      ...found.filter((x) => !carryKeys.has(x.key)),
+    ];
     const written = await aetherWrite(listing, facts, aetherPickRound(steps, new Set()), 1);
     const saved = await pool.query(
       `INSERT INTO aether_sessions (customer_id, tracked_listing_id, ends_at, intro, steps) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
