@@ -4771,11 +4771,20 @@ function isPrivateAddress(ip) {
   return v6 === '::1' || v6 === '::' || v6.startsWith('fc') || v6.startsWith('fd') || v6.startsWith('fe80');
 }
 
+// Newer Node versions ask for ALL of a site's addresses (options.all) and
+// expect a list back; older ones ask for one. Answer in whichever shape was
+// asked for, and refuse if any address is private.
 function safeLookup(hostname, options, callback) {
-  dnsLookup(hostname, { ...options, all: false }, (err, address, family) => {
+  if (typeof options === 'function') { callback = options; options = {}; }
+  const opts = typeof options === 'number' ? { family: options } : { ...(options || {}) };
+  const wantAll = !!opts.all;
+  dnsLookup(hostname, { ...opts, all: true }, (err, addresses) => {
     if (err) return callback(err);
-    if (isPrivateAddress(address)) return callback(new Error('That address is not a public website.'));
-    callback(null, address, family);
+    const list = (Array.isArray(addresses) ? addresses : []).filter((a) => a && a.address);
+    if (!list.length) return callback(new Error('Could not find that website address.'));
+    if (list.some((a) => isPrivateAddress(a.address))) return callback(new Error('That address is not a public website.'));
+    if (wantAll) return callback(null, list);
+    callback(null, list[0].address, list[0].family);
   });
 }
 const scanHttpAgent = new (require('http').Agent)({ lookup: safeLookup });
