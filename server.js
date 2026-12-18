@@ -13797,14 +13797,14 @@ app.get('/api/aether/:listingId', requireAuth, async (req, res) => {
 
 
 // ---------------------------------------------------------------------------
-// AETHER VOICE — OpenAI text-to-speech (voice "fable", laid-back delivery).
+// AETHER VOICE — OpenAI text-to-speech (voice "alloy", noir-detective delivery).
 // Billed to Ty's OpenAI account, roughly 1.5 cents per spoken minute.
 // Audio is cached in memory, so replaying the same words costs nothing,
 // and each plan has a monthly allowance (about 1,000 characters = 1 minute)
 // so one account can't run up the bill.
 // ---------------------------------------------------------------------------
 const AETHER_VOICE_CHARS_PER_MONTH = { watch: 60000, grow: 150000, managed: 300000, fullservice: 300000 };
-const AETHER_VOICE_INSTRUCTIONS = 'Voice: laid-back, mellow and effortlessly cool, like a surfer who is never in a rush. Tone: relaxed, warm and reassuring, keeping things light and friendly. Read the words exactly as written. Do not add slang. Steady, unhurried pace with natural pauses between sentences.';
+const AETHER_VOICE_INSTRUCTIONS = 'Affect: a cool, mysterious noir detective. Tone: calm, confident and a little detached, but subtly reassuring, like someone who has seen it all and knows exactly how to handle this. Delivery: measured and deliberate, with short dramatic pauses between sentences, never rushed. Read the words exactly as written. Do not add words or slang.';
 const aetherAudioCache = new Map(); // key -> Buffer, newest last
 function aetherCacheGet(key) {
   const hit = aetherAudioCache.get(key);
@@ -13825,7 +13825,7 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
     const { plan, status } = await getCustomerPlanStatus(req.customer.id);
     if (status !== 'active' || !plan) return res.status(403).json({ error: 'Voice is available on an active plan.' });
 
-    const voice = process.env.AETHER_VOICE || 'fable';
+    const voice = process.env.AETHER_VOICE || 'alloy';
     const model = process.env.AETHER_TTS_MODEL || 'gpt-4o-mini-tts';
     const key = crypto.createHash('sha256').update(`${model}|${voice}|${text}`).digest('hex');
     let audio = aetherCacheGet(key);
