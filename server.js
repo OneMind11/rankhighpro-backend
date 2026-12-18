@@ -1044,6 +1044,35 @@ async function initDb() {
     );
   `);
 
+  // ---------------------------------------------------------------------
+  // AETHER — the customer's daily guide. Each session is a 2-hour work
+  // window with an ordered list of steps. New tables only; nothing
+  // existing changes. Everything cascades when an account is deleted.
+  // ---------------------------------------------------------------------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS aether_sessions (
+      id SERIAL PRIMARY KEY,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      tracked_listing_id INTEGER NOT NULL REFERENCES tracked_listings(id) ON DELETE CASCADE,
+      started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      ends_at TIMESTAMPTZ NOT NULL,
+      intro TEXT,
+      steps JSONB NOT NULL DEFAULT '[]',
+      rounds INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active'
+    );
+    CREATE INDEX IF NOT EXISTS aether_sessions_listing_idx ON aether_sessions (tracked_listing_id, started_at DESC);
+    CREATE TABLE IF NOT EXISTS aether_log (
+      id SERIAL PRIMARY KEY,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      tracked_listing_id INTEGER REFERENCES tracked_listings(id) ON DELETE CASCADE,
+      step_key TEXT,
+      action TEXT NOT NULL,
+      note TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+
   console.log('Database tables ready.');
 }
 
@@ -13457,6 +13486,393 @@ Reply with JSON only: {"summary":"2 or 3 sentences explaining what the numbers m
   } catch (err) {
     console.error('ad campaign checkin error:', err.message);
     res.status(500).json({ error: 'Could not check the numbers just now.' });
+  }
+});
+
+// ===========================================================================
+// AETHER — the customer's daily guide.
+// Every day Aether looks at the customer's business and lines up the most
+// important things to do, in order, inside a 2-hour work window. Each step
+// says what it does and how it helps the business. Nothing happens without
+// the customer: "go" steps take them to the right tool, and approval steps
+// only post after they tap Approve. Aether never changes a business's name,
+// address, phone, hours or categories (those edits can get a Google
+// profile suspended).
+// ===========================================================================
+const AETHER_WINDOW_MS = 2 * 60 * 60 * 1000;
+const AETHER_MAX_STEPS_PER_ROUND = 8;
+
+async function aetherOwnedListing(customerId, listingId) {
+  const r = await pool.query(
+    `SELECT tl.*, c.plan, c.status AS customer_status, c.email
+       FROM tracked_listings tl JOIN customers c ON c.id = tl.customer_id
+      WHERE tl.id = $1 AND tl.customer_id = $2`,
+    [listingId, customerId]
+  );
+  return r.rows[0] || null;
+}
+
+// Everything Aether could suggest right now, most important first. Each
+// step has a stable key so the same item is never listed twice in a day,
+// and so a step disappears (counts as done) once the work is really done.
+async function aetherCandidates(listing) {
+  const id = listing.id;
+  const plan = listing.plan;
+  const limits = TIER_LIMITS[plan] || TIER_LIMITS.watch;
+  const q = (sql, params) => pool.query(sql, params).then((r) => r.rows).catch(() => []);
+
+  const [gbpConn, pendingPosts, approvedPosts, recentPosts, newReplies, recentRequests, keywords, history, suggestions, citations, backlinks] = await Promise.all([
+    q(`SELECT 1 FROM gbp_connections WHERE customer_id = $1`, [listing.customer_id]),
+    q(`SELECT id, content FROM gbp_posts WHERE tracked_listing_id = $1 AND status = 'pending' ORDER BY created_at ASC LIMIT 3`, [id]),
+    q(`SELECT id, content FROM gbp_posts WHERE tracked_listing_id = $1 AND status = 'approved' AND posted_to_google_at IS NULL ORDER BY created_at ASC LIMIT 3`, [id]),
+    q(`SELECT id FROM gbp_posts WHERE tracked_listing_id = $1 AND created_at > now() - interval '7 days' LIMIT 1`, [id]),
+    q(`SELECT id, reviewer_name, rating, review_text, ai_draft_reply FROM review_replies WHERE tracked_listing_id = $1 AND status = 'new' ORDER BY created_at DESC LIMIT 5`, [id]),
+    q(`SELECT id FROM review_requests WHERE tracked_listing_id = $1 AND created_at > now() - interval '14 days'`, [id]),
+    q(`SELECT keyword, local_pack_position, previous_position FROM tracked_keywords WHERE tracked_listing_id = $1`, [id]),
+    q(`SELECT local_pack_position, review_count, rating FROM rank_history WHERE tracked_listing_id = $1 ORDER BY checked_at DESC LIMIT 2`, [id]),
+    q(`SELECT id FROM keyword_suggestions WHERE tracked_listing_id = $1 AND status = 'new' LIMIT 1`, [id]),
+    q(`SELECT completed FROM citation_checklist WHERE tracked_listing_id = $1 AND completed = true`, [id]),
+    isProLike(plan) ? q(`SELECT id FROM backlink_opportunities WHERE tracked_listing_id = $1 LIMIT 1`, [id]) : Promise.resolve([{}]),
+  ]);
+
+  const googleOn = gbpConnectEnabled(listing.email);
+  const connected = gbpConn.length > 0;
+  const linked = connected && !!listing.gbp_location_name;
+  const steps = [];
+  const add = (s) => steps.push({ status: 'todo', ...s });
+
+  // 1. Foundations — everything else works better once these are set.
+  if (!listing.review_link) add({
+    key: 'review_link', target: `reviewLinkInput-${id}`, minutes: 3, kind: 'go',
+    title: 'Save your Google review link',
+    why: 'This tells RankHighPro exactly which Google listing is yours, so your rankings, phone number and review requests all point to the right place.',
+    how: 'Open your Google listing, tap "Ask for reviews", copy the link, and paste it into the review link box.',
+  });
+  if (googleOn && !connected) add({
+    key: 'connect_google', target: 'gbpConnectCard', minutes: 3, kind: 'go',
+    title: 'Connect your Google Business Profile',
+    why: 'Once connected, posts and review replies you approve go straight onto Google for you. No copying and pasting.',
+    how: 'Tap Connect Google and sign in with the Google account that manages your listing.',
+  });
+  if (googleOn && connected && !listing.gbp_location_name) add({
+    key: 'link_location', target: 'gbpConnectCard', minutes: 2, kind: 'go',
+    title: 'Pick which Google listing to post to',
+    why: 'So everything you approve lands on the right business on Google.',
+    how: 'In the Google card, choose your business from the list and tap Save.',
+  });
+
+  // 2. Reviews waiting for an answer. Good reviews can be approved in one
+  //    tap; 1-3 star reviews always go to the full editor so the owner
+  //    reads and adjusts the reply themselves.
+  newReplies.forEach((r) => {
+    const good = Number(r.rating) >= 4 && r.ai_draft_reply;
+    add({
+      key: `reply_review:${r.id}`, target: `reviewRepliesContainer-${id}`, minutes: good ? 2 : 6,
+      kind: good && linked ? 'approve_reply' : 'go', refId: r.id,
+      title: good ? `Thank ${r.reviewer_name || 'your reviewer'} for their ${r.rating}-star review` : `Answer ${r.reviewer_name || 'a customer'}'s ${r.rating || ''}-star review carefully`,
+      why: good
+        ? 'Google and future customers see that you answer reviews. Owners who reply look trustworthy and active.'
+        : 'A calm, helpful answer to an unhappy review shows future customers you care. Read it and adjust the reply in your own words before posting.',
+      how: good ? 'Read the reply we wrote. If it sounds right, approve it.' : 'Open Review Replies, edit the draft so it sounds like you, then post it.',
+      preview: { review: String(r.review_text || '').slice(0, 400), reply: String(r.ai_draft_reply || '').slice(0, 800), rating: r.rating },
+    });
+  });
+
+  // 3. Posts already written and waiting.
+  pendingPosts.forEach((p) => add({
+    key: `approve_post:${p.id}`, target: `gbpPostsContainer-${id}`, minutes: 2,
+    kind: 'approve_post', refId: p.id, canPublish: linked,
+    title: 'Approve this week\'s Google post',
+    why: 'Fresh posts show Google your business is open and active, which helps you show up in the map results.',
+    how: linked ? 'Read the post. If you like it, approve it and it goes live on Google.' : 'Read the post and approve it. Then post it on your Google listing.',
+    preview: { post: String(p.content || '').slice(0, 900) },
+  }));
+  approvedPosts.forEach((p) => add({
+    key: `publish_post:${p.id}`, target: `gbpPostsContainer-${id}`, minutes: 2,
+    kind: linked ? 'publish_post' : 'go', refId: p.id,
+    title: 'Put your approved post live on Google',
+    why: 'You already approved it. It only helps once customers can see it on Google.',
+    how: linked ? 'Tap Post to Google.' : 'Copy the post and paste it into your Google listing as an update.',
+    preview: { post: String(p.content || '').slice(0, 900) },
+  }));
+  if (!pendingPosts.length && !approvedPosts.length && !recentPosts.length) add({
+    key: 'weekly_post', target: `gbpPostsContainer-${id}`, minutes: 4, kind: 'go',
+    title: 'Make this week\'s Google post',
+    why: 'Businesses that post every week look active to Google. We write it and make the photo; you just look it over.',
+    how: 'Tap "Generate a post + photo". When it shows up, read it and approve it.',
+  });
+
+  // 4. Rankings that slipped.
+  const dropped = keywords
+    .filter((k) => k.previous_position != null && (k.local_pack_position == null || k.local_pack_position > k.previous_position))
+    .sort((a, b) => ((b.local_pack_position || 99) - b.previous_position) - ((a.local_pack_position || 99) - a.previous_position));
+  if (dropped.length) {
+    const k = dropped[0];
+    add({
+      key: `rank_drop:${String(k.keyword).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`, target: `beatCompetitorContainer-${id}`, minutes: 10, kind: 'go',
+      title: `Win back "${k.keyword}"`,
+      why: `You moved from #${k.previous_position} to ${k.local_pack_position ? '#' + k.local_pack_position : 'outside the top results'}. Seeing exactly what the business above you is doing shows you what to fix first.`,
+      how: 'Open Beat This Competitor, pick the business right above you, and follow the side-by-side plan.',
+    });
+  }
+
+  // 5. Reviews — the biggest lever for most local businesses.
+  if (listing.review_link && recentRequests.length < 3) add({
+    key: 'review_requests', target: `reviewerName-${id}`, minutes: 8, kind: 'go',
+    title: 'Ask 3 happy customers for a review',
+    why: 'More recent 5-star reviews is one of the fastest ways to move up on Google Maps, and it makes new customers pick you.',
+    how: 'Think of 3 customers you did great work for recently. Add each one in "Request a review" and we send the ask for you.',
+  });
+
+  // 6. Growth work.
+  if (suggestions.length) add({
+    key: 'keyword_opps', target: `keywordSuggestionsContainer-${id}`, minutes: 8, kind: 'go',
+    title: 'Look at your keyword opportunities',
+    why: 'These are searches people in your area really make that you could rank for. Each one comes with the exact words to use.',
+    how: 'Open Keyword Opportunities and read the first one. Use the suggested wording on your listing and website.',
+  });
+  if ((limits.extraKeywordsLimit || 0) > 0 && keywords.length < Math.min(3, limits.extraKeywordsLimit)) add({
+    key: 'add_keywords', target: `keywordSuggestionsContainer-${id}`, minutes: 3, kind: 'go',
+    title: 'Track a few more searches',
+    why: 'Customers search in different ways. Tracking more of them shows where you are winning and where you are missing calls.',
+    how: 'In Keyword Opportunities, type a search a customer would use, like your service plus your city, and track it.',
+  });
+  if (citations.length < CITATION_DIRECTORIES.length) add({
+    key: 'citations', target: `citationContainer-${id}`, minutes: 15, kind: 'go',
+    title: 'List your business on one more directory',
+    why: 'When Yelp, Apple Maps, Bing and others all show the same name, address and phone, Google trusts your business more.',
+    how: 'Open Citation Building, pick the next directory, and add your business. Tick it off when it is done.',
+  });
+  if (listing.website_url && !listing.website_builder) add({
+    key: 'website_check', target: `schemaContainer-${id}`, minutes: 5, kind: 'go',
+    title: 'Check your website for Google',
+    why: 'Your website should tell Google what you do and where. We check it and give you one copy-and-paste fix.',
+    how: 'Tap "Check website now", pick what your website is built on, and follow the steps.',
+  });
+  if (isProLike(plan) && !backlinks.length) add({
+    key: 'backlinks', target: `backlinkContainer-${id}`, minutes: 10, kind: 'go',
+    title: 'Get your list of local links',
+    why: 'Links from local sites (chamber, suppliers, community pages) tell Google you are a real, trusted local business.',
+    how: 'Open Backlink Building and generate your list. Each one comes with a message ready to send.',
+  });
+
+  return {
+    steps,
+    facts: {
+      rank: history[0] ? history[0].local_pack_position : null,
+      previousRank: history[1] ? history[1].local_pack_position : null,
+      reviews: history[0] ? history[0].review_count : null,
+      rating: history[0] ? history[0].rating : null,
+    },
+  };
+}
+
+// Fills a round with steps that fit the 2-hour window.
+function aetherPickRound(candidates, excludeKeys) {
+  const picked = [];
+  let minutes = 0;
+  for (const s of candidates) {
+    if (excludeKeys.has(s.key)) continue;
+    if (picked.length >= AETHER_MAX_STEPS_PER_ROUND) break;
+    if (minutes + s.minutes > 120 && picked.length) break;
+    picked.push(s);
+    minutes += s.minutes;
+  }
+  return picked;
+}
+
+// Aether's own words: a short intro and a business-specific "why" for each
+// step. If the AI is unavailable, the built-in wording above is used.
+async function aetherWrite(listing, facts, steps, round) {
+  const fallbackIntro = steps.length
+    ? `Here is your plan${round > 1 ? ' for the next stretch' : ' for today'}: ${steps.length} step${steps.length === 1 ? '' : 's'}, about ${steps.reduce((a, s) => a + s.minutes, 0)} minutes. Go in order. I will check off each one as you finish it.`
+    : 'You are all caught up. Nothing important is waiting right now.';
+  if (!steps.length) return { intro: fallbackIntro, steps };
+  try {
+    const system = 'You are Aether, the friendly guide inside RankHighPro, a tool that helps local service businesses rank higher on Google Maps and get more calls. You talk to busy business owners who are not technical. Use short, plain sentences. No jargon (never say SEO, NAP, schema, SERP, citations or GBP). Be warm and direct, not salesy. Never promise a specific ranking.';
+    const prompt = `Business: ${listing.business_name}
+Type: ${listing.business_category || listing.keyword}
+Area: ${listing.location}
+Main search they want to win: "${listing.keyword}"
+Current Google Maps position: ${facts.rank == null ? 'not in the top results yet' : '#' + facts.rank}${facts.previousRank != null && facts.rank != null && facts.previousRank !== facts.rank ? ` (was #${facts.previousRank})` : ''}
+Google reviews: ${facts.reviews == null ? 'unknown' : facts.reviews}${facts.rating ? ', ' + facts.rating + ' stars' : ''}
+This is ${round > 1 ? 'a follow-up round (they chose to keep going)' : "today's plan"}.
+
+Steps, in order:
+${steps.map((s, i) => `${i + 1}. key=${s.key} | ${s.title} | ${s.why}`).join('\n')}
+
+Write JSON only: {"intro":"2 or 3 sentences greeting the owner by business name, saying what today's plan will do for their business and roughly how long it takes (${steps.reduce((a, s) => a + s.minutes, 0)} minutes)","why":{"<key>":"1 or 2 sentences for that step: what it does and how it helps THIS business get more customers, mentioning their type of work or area where natural"}}`;
+    const out = await aiJson(system, prompt, 1500);
+    const clean = (t, n) => String(t || '').replace(/\s+/g, ' ').trim().slice(0, n);
+    const intro = clean(out && out.intro, 600) || fallbackIntro;
+    const whys = (out && out.why) || {};
+    return { intro, steps: steps.map((s) => (clean(whys[s.key], 400) ? { ...s, why: clean(whys[s.key], 400) } : s)) };
+  } catch (e) {
+    return { intro: fallbackIntro, steps };
+  }
+}
+
+async function aetherLog(customerId, listingId, stepKey, action, note) {
+  try {
+    await pool.query(
+      `INSERT INTO aether_log (customer_id, tracked_listing_id, step_key, action, note) VALUES ($1, $2, $3, $4, $5)`,
+      [customerId, listingId, stepKey || null, action, note ? String(note).slice(0, 500) : null]
+    );
+  } catch (e) { /* the log never blocks the customer */ }
+}
+
+// Marks steps done when the real work is finished (e.g. the post went live),
+// even if the customer did it from the tool itself instead of from Aether.
+async function aetherRefresh(session, listing) {
+  const { steps: fresh } = await aetherCandidates(listing);
+  const liveKeys = new Set(fresh.map((s) => s.key));
+  let changed = false;
+  const steps = (session.steps || []).map((s) => {
+    if (s.status === 'todo' && !liveKeys.has(s.key)) { changed = true; return { ...s, status: 'done', doneAt: new Date().toISOString(), auto: true }; }
+    return s;
+  });
+  if (changed) {
+    await pool.query(`UPDATE aether_sessions SET steps = $1 WHERE id = $2`, [JSON.stringify(steps), session.id]);
+  }
+  return { ...session, steps };
+}
+
+function aetherView(session) {
+  if (!session) return null;
+  const now = Date.now();
+  const steps = session.steps || [];
+  return {
+    id: session.id,
+    intro: session.intro,
+    steps,
+    startedAt: session.started_at,
+    endsAt: session.ends_at,
+    windowOpen: new Date(session.ends_at).getTime() > now,
+    isToday: now - new Date(session.started_at).getTime() < 18 * 60 * 60 * 1000,
+    rounds: session.rounds,
+    done: steps.filter((s) => s.status === 'done').length,
+    total: steps.length,
+  };
+}
+
+async function aetherGuard(req, res) {
+  const listing = await aetherOwnedListing(req.customer.id, parseInt(req.params.listingId, 10));
+  if (!listing) { res.status(404).json({ error: 'Listing not found' }); return null; }
+  if (listing.customer_status !== 'active' || !listing.plan) { res.status(403).json({ error: 'Aether is available on an active plan.' }); return null; }
+  return listing;
+}
+
+// GET /api/aether/:listingId — today's session (if any) plus a preview.
+app.get('/api/aether/:listingId', requireAuth, async (req, res) => {
+  try {
+    const listing = await aetherGuard(req, res);
+    if (!listing) return;
+    const r = await pool.query(
+      `SELECT * FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 ORDER BY started_at DESC LIMIT 1`,
+      [listing.id, req.customer.id]
+    );
+    let session = r.rows[0] || null;
+    if (session) session = await aetherRefresh(session, listing);
+    let view = aetherView(session);
+    if (view && !view.isToday) view = null; // a new day gets a new plan
+    let preview = null;
+    if (!view) {
+      const { steps } = await aetherCandidates(listing);
+      const round = aetherPickRound(steps, new Set());
+      preview = { count: round.length, minutes: round.reduce((a, s) => a + s.minutes, 0), first: round[0] ? round[0].title : null };
+    }
+    res.json({ session: view, preview, businessName: listing.business_name });
+  } catch (err) {
+    console.error('aether get error:', err.message);
+    res.status(500).json({ error: 'Aether could not load right now.' });
+  }
+});
+
+// POST /api/aether/:listingId/start — lays out today's plan.
+app.post('/api/aether/:listingId/start', requireAuth, async (req, res) => {
+  try {
+    const listing = await aetherGuard(req, res);
+    if (!listing) return;
+    // One plan per day: if today's already exists, just return it.
+    const existing = await pool.query(
+      `SELECT * FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 AND started_at > now() - interval '18 hours' ORDER BY started_at DESC LIMIT 1`,
+      [listing.id, req.customer.id]
+    );
+    if (existing.rows[0]) return res.json({ session: aetherView(await aetherRefresh(existing.rows[0], listing)) });
+
+    const { steps, facts } = await aetherCandidates(listing);
+    const written = await aetherWrite(listing, facts, aetherPickRound(steps, new Set()), 1);
+    const saved = await pool.query(
+      `INSERT INTO aether_sessions (customer_id, tracked_listing_id, ends_at, intro, steps) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [req.customer.id, listing.id, new Date(Date.now() + AETHER_WINDOW_MS), written.intro, JSON.stringify(written.steps)]
+    );
+    await aetherLog(req.customer.id, listing.id, null, 'plan_started', `${written.steps.length} steps`);
+    res.json({ session: aetherView(saved.rows[0]) });
+  } catch (err) {
+    console.error('aether start error:', err.message);
+    res.status(500).json({ error: 'Aether could not make a plan right now. Please try again in a minute.' });
+  }
+});
+
+// POST /api/aether/:listingId/continue — "keep going": opens another
+// 2-hour window and adds the next steps.
+app.post('/api/aether/:listingId/continue', requireAuth, async (req, res) => {
+  try {
+    const listing = await aetherGuard(req, res);
+    if (!listing) return;
+    const r = await pool.query(
+      `SELECT * FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 ORDER BY started_at DESC LIMIT 1`,
+      [listing.id, req.customer.id]
+    );
+    const session = r.rows[0];
+    if (!session) return res.status(400).json({ error: 'Start today\'s plan first.' });
+    const current = await aetherRefresh(session, listing);
+    const usedKeys = new Set((current.steps || []).map((s) => s.key));
+    const { steps, facts } = await aetherCandidates(listing);
+    // Leftover to-dos stay on the list; new ones are added after them.
+    const fresh = aetherPickRound(steps, usedKeys);
+    const written = fresh.length ? await aetherWrite(listing, facts, fresh, (session.rounds || 1) + 1) : { intro: null, steps: [] };
+    const allSteps = [...(current.steps || []), ...written.steps];
+    const saved = await pool.query(
+      `UPDATE aether_sessions SET steps = $1, ends_at = $2, rounds = rounds + 1, intro = COALESCE($3, intro), status = 'active' WHERE id = $4 RETURNING *`,
+      [JSON.stringify(allSteps), new Date(Date.now() + AETHER_WINDOW_MS), written.intro, session.id]
+    );
+    await aetherLog(req.customer.id, listing.id, null, 'kept_going', `${written.steps.length} new steps`);
+    res.json({ session: aetherView(saved.rows[0]), added: written.steps.length });
+  } catch (err) {
+    console.error('aether continue error:', err.message);
+    res.status(500).json({ error: 'Aether could not add more steps right now.' });
+  }
+});
+
+// POST /api/aether/:listingId/step  Body: { key, action: 'done' | 'skip' | 'undo' }
+app.post('/api/aether/:listingId/step', requireAuth, async (req, res) => {
+  try {
+    const listing = await aetherGuard(req, res);
+    if (!listing) return;
+    const key = String(req.body?.key || '');
+    const action = String(req.body?.action || '');
+    if (!['done', 'skip', 'undo'].includes(action)) return res.status(400).json({ error: 'Unknown action' });
+    const r = await pool.query(
+      `SELECT * FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 ORDER BY started_at DESC LIMIT 1`,
+      [listing.id, req.customer.id]
+    );
+    const session = r.rows[0];
+    if (!session) return res.status(404).json({ error: 'No plan yet' });
+    let found = false;
+    const steps = (session.steps || []).map((s) => {
+      if (s.key !== key) return s;
+      found = true;
+      if (action === 'undo') return { ...s, status: 'todo', doneAt: null, auto: false };
+      return { ...s, status: action === 'skip' ? 'skipped' : 'done', doneAt: new Date().toISOString(), auto: false };
+    });
+    if (!found) return res.status(404).json({ error: 'That step is not on today\'s plan.' });
+    const saved = await pool.query(`UPDATE aether_sessions SET steps = $1 WHERE id = $2 RETURNING *`, [JSON.stringify(steps), session.id]);
+    await aetherLog(req.customer.id, listing.id, key, action);
+    res.json({ session: aetherView(saved.rows[0]) });
+  } catch (err) {
+    console.error('aether step error:', err.message);
+    res.status(500).json({ error: 'Could not update that step.' });
   }
 });
 
