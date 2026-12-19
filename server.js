@@ -5578,6 +5578,45 @@ async function chatWithClaude(systemPrompt, history, message, image, imageMediaT
   return reply ? { reply } : { error: 'No reply from Claude.' };
 }
 
+
+// OpenAI retires gpt-4o-mini (and the rest of GPT-4o / GPT-4.1) from the API
+// on January 14, 2027. Its named replacement is gpt-6-luna, which is also
+// cheaper. This tries Luna first (with reasoning off so it answers quickly,
+// the way gpt-4o-mini did) and only falls back to the older model if Luna
+// refuses the request, so nothing breaks during the switch. OPENAI_TEXT_MODEL
+// in Railway can override the first choice without a code change.
+const OPENAI_TEXT_MODELS = [...new Set([process.env.OPENAI_TEXT_MODEL, 'gpt-6-luna', 'gpt-4o-mini'].filter(Boolean))];
+let openaiWorkingModel = null;
+async function openaiChat(body, ms) {
+  const order = openaiWorkingModel ? [openaiWorkingModel, ...OPENAI_TEXT_MODELS.filter((m) => m !== openaiWorkingModel)] : OPENAI_TEXT_MODELS;
+  let last = { response: null, data: null };
+  for (const model of order) {
+    const payload = { ...body, model };
+    if (/^gpt-[6-9]|^gpt-5/.test(model) && payload.reasoning_effort === undefined) payload.reasoning_effort = 'none';
+    let response, data;
+    try {
+      response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: timeoutSignal(ms || 60000),
+      });
+      data = await response.json().catch(() => ({}));
+    } catch (err) {
+      last = { response: null, data: { error: { message: err.message } }, model };
+      continue;
+    }
+    if (response.ok) { openaiWorkingModel = model; return { response, data, model }; }
+    last = { response, data, model };
+    // Only move on when the model itself is the problem (missing, retired,
+    // or it doesn't accept a setting). Other errors (bad key, rate limit)
+    // would fail the same way on every model.
+    if (![400, 404].includes(response.status)) break;
+    console.error(`OpenAI ${model} refused (${response.status}): ${data && data.error && data.error.message}`);
+  }
+  return last;
+}
+
 async function chatWithOpenAiCompatible(baseUrl, apiKey, model, systemPrompt, history, message, image, imageMediaType, supportsVision) {
   if (!apiKey) return { error: 'API key not configured for this model.' };
   const built = buildUserContent(message, image, imageMediaType, supportsVision);
@@ -5598,6 +5637,11 @@ async function chatWithOpenAiCompatible(baseUrl, apiKey, model, systemPrompt, hi
   ].slice(-21); // system + last 20
 
   let response, data;
+  if (baseUrl.startsWith('https://api.openai.com/')) {
+    const r = await openaiChat({ messages }, 60000);
+    if (!r.response) return { error: `ChatGPT request failed: ${(r.data && r.data.error && r.data.error.message) || 'no response'}` };
+    response = r.response; data = r.data; model = r.model;
+  } else {
   try {
     response = await fetch(baseUrl, {
       method: 'POST',
@@ -5608,6 +5652,7 @@ async function chatWithOpenAiCompatible(baseUrl, apiKey, model, systemPrompt, hi
     data = await response.json().catch(() => ({}));
   } catch (err) {
     return { error: `${model} request failed: ${err.message}` };
+  }
   }
   const reply = data?.choices?.[0]?.message?.content?.trim();
   return reply ? { reply } : { error: `${model} error ${response.status}: ${data?.error?.message || 'no reply'}` };
@@ -5694,7 +5739,7 @@ async function chatWithGemini(systemPrompt, history, message, image, imageMediaT
 
 const AI_PROVIDERS = {
   claude: { label: 'Claude', run: (sys, hist, msg, img, mt) => chatWithClaude(sys, hist, msg, img, mt) },
-  chatgpt: { label: 'ChatGPT', run: (sys, hist, msg, img, mt) => chatWithOpenAiCompatible('https://api.openai.com/v1/chat/completions', process.env.OPENAI_API_KEY, 'gpt-4o-mini', sys, hist, msg, img, mt, true) },
+  chatgpt: { label: 'ChatGPT', run: (sys, hist, msg, img, mt) => chatWithOpenAiCompatible('https://api.openai.com/v1/chat/completions', process.env.OPENAI_API_KEY, OPENAI_TEXT_MODELS[0], sys, hist, msg, img, mt, true) },
   gemini: { label: 'Gemini', run: (sys, hist, msg, img, mt) => chatWithGemini(sys, hist, msg, img, mt) },
   perplexity: { label: 'Perplexity', run: (sys, hist, msg, img, mt) => chatWithOpenAiCompatible('https://api.perplexity.ai/chat/completions', process.env.PERPLEXITY_API_KEY, 'sonar', sys, hist, msg, img, mt, false) },
   grok: { label: 'Grok', run: (sys, hist, msg, img, mt) => chatWithOpenAiCompatible('https://api.x.ai/v1/chat/completions', process.env.XAI_API_KEY, 'grok-4.6', sys, hist, msg, img, mt, false) },
@@ -7972,18 +8017,7 @@ function textMentionsBusiness(text, businessName) {
 async function checkChatGPTMention(prompt, businessName) {
   if (!process.env.OPENAI_API_KEY) return null;
   try {
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: prompt }],
-      }),
-    });
-    const data = await response.json();
+    const { data } = await openaiChat({ messages: [{ role: 'user', content: prompt }] }, 60000);
     const text = data?.choices?.[0]?.message?.content || '';
     return textMentionsBusiness(text, businessName);
   } catch (err) {
@@ -12794,20 +12828,13 @@ async function aiJson(system, prompt, maxTokens) {
   }
   if (process.env.OPENAI_API_KEY) {
     try {
-      const r = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: process.env.OPENAI_PLAN_MODEL || 'gpt-4o-mini',
-          response_format: { type: 'json_object' },
-          messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
-        }),
-        signal: timeoutSignal(120000),
-      });
-      const data = await r.json().catch(() => ({}));
+      const { response: r, data } = await openaiChat({
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
+      }, 120000);
       const parsed = extractJsonObject(data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content);
       if (parsed) return parsed;
-      problems.push(`ChatGPT ${r.status}`);
+      problems.push(`ChatGPT ${r ? r.status : 'no response'}`);
     } catch (e) { problems.push(`ChatGPT: ${e.message}`); }
   }
   console.error('aiJson failed:', problems.join(' / '));
@@ -13798,7 +13825,7 @@ app.get('/api/aether/:listingId', requireAuth, async (req, res) => {
 
 // ---------------------------------------------------------------------------
 // AETHER VOICE — OpenAI text-to-speech (voice "alloy", noir-detective delivery).
-// Billed to Ty's OpenAI account, roughly 1.5 cents per spoken minute.
+// Billed to Ty's OpenAI account, roughly 2-3 cents per spoken minute.
 // Audio is cached in memory, so replaying the same words costs nothing,
 // and each plan has a monthly allowance (about 1,000 characters = 1 minute)
 // so one account can't run up the bill.
@@ -13816,7 +13843,94 @@ function aetherCachePut(key, buf) {
   while (aetherAudioCache.size > 300) aetherAudioCache.delete(aetherAudioCache.keys().next().value);
 }
 
-// POST /api/aether/speak  Body: { text } — returns an MP3 of Aether saying it.
+
+// OpenAI shuts down its text-to-speech models (gpt-4o-mini-tts and the
+// /v1/audio/speech workflow) on January 6, 2027. The replacement,
+// gpt-realtime-2.1-mini, only talks over a live connection, so this opens
+// one, asks it to read the words exactly, collects the audio and closes it.
+// The result is a WAV file. If this ever fails, the old speech model is
+// tried next (it keeps working until January 6).
+function pcm16ToWav(pcm, sampleRate) {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0); h.writeUInt32LE(36 + pcm.length, 4); h.write('WAVE', 8);
+  h.write('fmt ', 12); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(sampleRate, 24); h.writeUInt32LE(sampleRate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34);
+  h.write('data', 36); h.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([h, pcm]);
+}
+
+function aetherRealtimeSpeak(text, voice, instructions) {
+  const model = process.env.AETHER_REALTIME_MODEL || 'gpt-realtime-2.1-mini';
+  return new Promise((resolve, reject) => {
+    if (typeof WebSocket !== 'function') return reject(new Error('This server has no WebSocket support.'));
+    let ws;
+    const chunks = [];
+    let finished = false;
+    const done = (err, value) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      try { ws && ws.close(); } catch (e) { /* already closed */ }
+      err ? reject(err) : resolve(value);
+    };
+    const timer = setTimeout(() => done(new Error('Realtime voice timed out.')), 45000);
+    try {
+      ws = new WebSocket(`wss://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`, {
+        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      });
+    } catch (e) { return done(e); }
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        type: 'session.update',
+        session: {
+          type: 'realtime',
+          output_modalities: ['audio'],
+          instructions: `You are a voice that reads text aloud. Read the user's text out loud exactly as written, word for word, then stop. Never answer it, add to it, change it or comment on it. ${instructions}`,
+          audio: { output: { voice, format: { type: 'audio/pcm', rate: 24000 } } },
+        },
+      }));
+      ws.send(JSON.stringify({
+        type: 'conversation.item.create',
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `Read this aloud exactly:\n\n${text}` }] },
+      }));
+      ws.send(JSON.stringify({ type: 'response.create' }));
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch (e) { return; }
+      if ((msg.type === 'response.output_audio.delta' || msg.type === 'response.audio.delta') && msg.delta) {
+        chunks.push(Buffer.from(msg.delta, 'base64'));
+      } else if (msg.type === 'response.done') {
+        const status = msg.response && msg.response.status;
+        if (status && status !== 'completed') return done(new Error(`Realtime voice ended: ${status}`));
+        const pcm = Buffer.concat(chunks);
+        if (pcm.length < 2400) return done(new Error('Realtime voice returned no audio.'));
+        done(null, pcm16ToWav(pcm, 24000));
+      } else if (msg.type === 'error') {
+        done(new Error(`Realtime voice error: ${(msg.error && msg.error.message) || 'unknown'}`));
+      }
+    };
+    ws.onerror = (e) => done(new Error(`Realtime voice connection failed${e && e.message ? ': ' + e.message : ''}`));
+    ws.onclose = () => done(new Error('Realtime voice connection closed early.'));
+  });
+}
+
+async function aetherSpeechApiSpeak(text, voice, instructions) {
+  const model = process.env.AETHER_TTS_MODEL || 'gpt-4o-mini-tts';
+  const r = await fetch('https://api.openai.com/v1/audio/speech', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, voice, input: text, instructions, response_format: 'mp3' }),
+    signal: timeoutSignal(45000),
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(`Speech API ${r.status}: ${err && err.error && err.error.message}`);
+  }
+  return Buffer.from(await r.arrayBuffer());
+}
+
+// POST /api/aether/speak  Body: { text } — returns audio of Aether saying it.
 app.post('/api/aether/speak', requireAuth, async (req, res) => {
   try {
     const text = String(req.body?.text || '').replace(/\s+/g, ' ').trim().slice(0, 1500);
@@ -13826,8 +13940,7 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
     if (status !== 'active' || !plan) return res.status(403).json({ error: 'Voice is available on an active plan.' });
 
     const voice = process.env.AETHER_VOICE || 'alloy';
-    const model = process.env.AETHER_TTS_MODEL || 'gpt-4o-mini-tts';
-    const key = crypto.createHash('sha256').update(`${model}|${voice}|${text}`).digest('hex');
+    const key = crypto.createHash('sha256').update(`${voice}|${AETHER_VOICE_INSTRUCTIONS}|${text}`).digest('hex');
     let audio = aetherCacheGet(key);
     if (!audio) {
       const month = new Date().toISOString().slice(0, 7);
@@ -13836,18 +13949,22 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
       if ((used.rows[0] ? used.rows[0].chars : 0) + text.length > limit) {
         return res.status(429).json({ error: "You've used this month's voice time. Aether's text still works, and voice comes back on the 1st." });
       }
-      const r = await fetch('https://api.openai.com/v1/audio/speech', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, voice, input: text, instructions: AETHER_VOICE_INSTRUCTIONS, response_format: 'mp3' }),
-        signal: timeoutSignal(45000),
-      });
-      if (!r.ok) {
-        const err = await r.json().catch(() => ({}));
-        console.error('aether speak error:', r.status, err && err.error && err.error.message);
-        return res.status(502).json({ error: 'Aether lost its voice for a moment. Try again.' });
+      let buf = null, type = null;
+      try {
+        buf = await aetherRealtimeSpeak(text, voice, AETHER_VOICE_INSTRUCTIONS);
+        type = 'audio/wav';
+        console.log(`aether voice: realtime ok (${text.length} chars)`);
+      } catch (rtErr) {
+        console.error('aether voice: realtime failed, trying speech model:', rtErr.message);
+        try {
+          buf = await aetherSpeechApiSpeak(text, voice, AETHER_VOICE_INSTRUCTIONS);
+          type = 'audio/mpeg';
+        } catch (spErr) {
+          console.error('aether voice: speech model failed too:', spErr.message);
+          return res.status(502).json({ error: 'Aether lost its voice for a moment. Try again.' });
+        }
       }
-      audio = Buffer.from(await r.arrayBuffer());
+      audio = { buf, type };
       aetherCachePut(key, audio);
       await pool.query(
         `INSERT INTO aether_voice_usage (customer_id, month, chars) VALUES ($1, $2, $3)
@@ -13855,9 +13972,9 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
         [req.customer.id, month, text.length]
       );
     }
-    res.set('Content-Type', 'audio/mpeg');
+    res.set('Content-Type', audio.type);
     res.set('Cache-Control', 'private, max-age=86400');
-    res.send(audio);
+    res.send(audio.buf);
   } catch (err) {
     console.error('aether speak error:', err.message);
     res.status(500).json({ error: 'Aether lost its voice for a moment. Try again.' });
