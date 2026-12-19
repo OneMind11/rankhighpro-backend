@@ -13949,22 +13949,24 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
       if ((used.rows[0] ? used.rows[0].chars : 0) + text.length > limit) {
         return res.status(429).json({ error: "You've used this month's voice time. Aether's text still works, and voice comes back on the 1st." });
       }
-      let buf = null, type = null;
+      let buf = null, type = null, engine = 'realtime', rtError = '';
       try {
         buf = await aetherRealtimeSpeak(text, voice, AETHER_VOICE_INSTRUCTIONS);
         type = 'audio/wav';
         console.log(`aether voice: realtime ok (${text.length} chars)`);
       } catch (rtErr) {
         console.error('aether voice: realtime failed, trying speech model:', rtErr.message);
+        rtError = rtErr.message;
         try {
           buf = await aetherSpeechApiSpeak(text, voice, AETHER_VOICE_INSTRUCTIONS);
           type = 'audio/mpeg';
+          engine = 'backup';
         } catch (spErr) {
           console.error('aether voice: speech model failed too:', spErr.message);
           return res.status(502).json({ error: 'Aether lost its voice for a moment. Try again.' });
         }
       }
-      audio = { buf, type };
+      audio = { buf, type, engine, rtError };
       aetherCachePut(key, audio);
       await pool.query(
         `INSERT INTO aether_voice_usage (customer_id, month, chars) VALUES ($1, $2, $3)
@@ -13973,6 +13975,11 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
       );
     }
     res.set('Content-Type', audio.type);
+    // Which voice engine answered, so the dashboard test link (?voicetest)
+    // can show it. Error text is trimmed and never includes the key.
+    res.set('Access-Control-Expose-Headers', 'X-Aether-Voice, X-Aether-Voice-Error');
+    res.set('X-Aether-Voice', audio.engine || 'realtime');
+    if (audio.rtError) res.set('X-Aether-Voice-Error', String(audio.rtError).replace(/[^\x20-\x7E]/g, '').replace(/sk-[A-Za-z0-9_-]+/g, '[key]').slice(0, 180));
     res.set('Cache-Control', 'private, max-age=86400');
     res.send(audio.buf);
   } catch (err) {
