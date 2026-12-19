@@ -1063,6 +1063,11 @@ async function initDb() {
     );
     CREATE INDEX IF NOT EXISTS aether_sessions_listing_idx ON aether_sessions (tracked_listing_id, started_at DESC);
     ALTER TABLE customers ADD COLUMN IF NOT EXISTS first_name TEXT;
+    ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_phone TEXT;
+    ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_status TEXT NOT NULL DEFAULT 'off';
+    ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_consent_at TIMESTAMPTZ;
+    ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_pending JSONB;
+    CREATE INDEX IF NOT EXISTS customers_aether_sms_phone_idx ON customers (aether_sms_phone);
     CREATE TABLE IF NOT EXISTS aether_voice_usage (
       customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
       month TEXT NOT NULL,
@@ -9827,16 +9832,18 @@ app.get('/api/public/gbp-post-image/:file', async (req, res) => {
     }
     const row = await pool.query(`SELECT image_base64 FROM gbp_posts WHERE id = $1`, [id]);
     if (!row.rows[0]?.image_base64) return res.status(404).end();
-    res.set('Content-Type', 'image/png');
+    const img = Buffer.from(row.rows[0].image_base64, 'base64');
+    // AI-made images are PNG; photos owners text in are usually JPEG.
+    res.set('Content-Type', img[0] === 0xff && img[1] === 0xd8 ? 'image/jpeg' : 'image/png');
     res.set('Cache-Control', 'public, max-age=86400');
-    res.send(Buffer.from(row.rows[0].image_base64, 'base64'));
+    res.send(img);
   } catch (err) {
     res.status(500).end();
   }
 });
 
 // POST /api/gbp-posts/:id/publish — puts an approved post live on Google.
-app.post('/api/gbp-posts/:id/publish', requireAuth, async (req, res) => {
+const gbpPublishHandler = async (req, res) => {
   try {
     if (!gbpConnectEnabled(req.customer.email)) return res.status(503).json({ error: 'Google posting is not available yet.' });
     const found = await pool.query(
@@ -9892,12 +9899,13 @@ app.post('/api/gbp-posts/:id/publish', requireAuth, async (req, res) => {
     console.error('gbp publish error:', err.message);
     res.status(500).json({ error: 'Could not post to Google right now.' });
   }
-});
+};
+app.post('/api/gbp-posts/:id/publish', requireAuth, gbpPublishHandler);
 
 // POST /api/review-replies/:id/publish  Body: { reply } — posts the reply
 // under the review on Google. Our reviews come from DataForSEO, so we find
 // the same review on Google by reviewer name and wording.
-app.post('/api/review-replies/:id/publish', requireAuth, async (req, res) => {
+const reviewReplyPublishHandler = async (req, res) => {
   try {
     if (!gbpConnectEnabled(req.customer.email)) return res.status(503).json({ error: 'Posting replies to Google is not available yet.' });
     const found = await pool.query(
@@ -9953,7 +9961,8 @@ app.post('/api/review-replies/:id/publish', requireAuth, async (req, res) => {
     console.error('review reply publish error:', err.message);
     res.status(err.status ? 502 : 500).json({ error: err.status ? err.message : 'Could not post your reply right now.' });
   }
-});
+};
+app.post('/api/review-replies/:id/publish', requireAuth, reviewReplyPublishHandler);
 
 // ---------------------------------------------------------------------------
 // GBP POST IMAGE GENERATOR
@@ -10065,7 +10074,7 @@ app.get('/api/gbp-posts', requireAuth, async (req, res) => {
 // PATCH /api/gbp-posts/:id/approve   (auth required)
 // PATCH /api/gbp-posts/:id/reject    (auth required)
 // ---------------------------------------------------------------------------
-app.patch('/api/gbp-posts/:id/approve', requireAuth, async (req, res) => {
+const gbpApproveHandler = async (req, res) => {
   try {
     const result = await pool.query(
       `UPDATE gbp_posts SET status = 'approved', decided_at = now()
@@ -10081,7 +10090,8 @@ app.patch('/api/gbp-posts/:id/approve', requireAuth, async (req, res) => {
     console.error('approve gbp-post error:', err.message);
     res.status(500).json({ error: 'Could not approve post' });
   }
-});
+};
+app.patch('/api/gbp-posts/:id/approve', requireAuth, gbpApproveHandler);
 
 app.patch('/api/gbp-posts/:id/reject', requireAuth, async (req, res) => {
   try {
@@ -13655,7 +13665,7 @@ async function aetherCandidates(listing) {
     key: 'review_requests', target: `reviewerName-${id}`, minutes: 8, kind: 'go',
     title: 'Ask 3 happy customers for a review',
     why: 'More recent 5-star reviews is one of the fastest ways to move up on Google Maps, and it makes new customers pick you.',
-    how: 'Think of 3 customers you did great work for recently. Add each one in "Request a review" and we send the ask for you.',
+    how: 'Think of 3 customers you did great work for recently. Add each one in "Request a review" with their email or cell number. With a cell number, your phone\'s texting app opens with the message and your review link ready. Just tap send.',
   });
 
   // 6. Growth work.
@@ -13701,6 +13711,60 @@ async function aetherCandidates(listing) {
   };
 }
 
+// Real competitor facts for Aether: who ranks above this business on the
+// map, their reviews and rating, and how much each one changed since the
+// check before. Built from the rank checks RankHighPro already saves, so it
+// costs nothing extra. Returns plain lines for Aether's AI prompts.
+async function aetherCompetitorFacts(listing) {
+  try {
+    const r = await pool.query(
+      `SELECT checked_at, local_pack_position, review_count, raw FROM rank_history
+        WHERE tracked_listing_id = $1 AND raw IS NOT NULL ORDER BY checked_at DESC LIMIT 2`,
+      [listing.id]
+    );
+    if (!r.rows.length) return '';
+    const [now, before] = r.rows;
+    const comps = (row) => {
+      if (!row || !row.raw) return [];
+      const fromPack = packCompetitors(row.raw.rank, listing, row.local_pack_position);
+      return fromPack.length ? fromPack : (row.raw.competitorDetails || []);
+    };
+    const nowComps = comps(now);
+    const beforeByName = new Map(comps(before).map((c) => [String(c.name).toLowerCase(), c]));
+    const myPos = now.local_pack_position;
+    const above = (myPos ? nowComps.filter((c) => c.rank < myPos) : nowComps).slice(-3);
+    const base = (above.length ? above : nowComps.slice(0, 3));
+    // Also include anyone above them who gained 3+ reviews since last check:
+    // that's often the real reason someone moved up.
+    const gainers = nowComps.filter((c) => {
+      if (base.includes(c) || (myPos && c.rank > myPos)) return false;
+      const p = beforeByName.get(String(c.name).toLowerCase());
+      return p && p.reviewCount != null && c.reviewCount != null && c.reviewCount - p.reviewCount >= 3;
+    });
+    const show = [...gainers, ...base].sort((a, b) => a.rank - b.rank);
+    if (!show.length) return '';
+    const days = before ? Math.max(1, Math.round((new Date(now.checked_at) - new Date(before.checked_at)) / 86400000)) : null;
+    const lines = show.map((c) => {
+      const prev = beforeByName.get(String(c.name).toLowerCase());
+      const bits = [`#${c.rank} ${c.name}`];
+      if (c.reviewCount != null) bits.push(`${c.reviewCount} reviews`);
+      if (c.rating != null) bits.push(`${c.rating} stars`);
+      if (prev && prev.reviewCount != null && c.reviewCount != null && c.reviewCount !== prev.reviewCount) {
+        bits.push(`${c.reviewCount > prev.reviewCount ? '+' : ''}${c.reviewCount - prev.reviewCount} reviews in the last ${days} day${days === 1 ? '' : 's'}`);
+      }
+      if (prev && prev.rank !== c.rank) bits.push(`moved from #${prev.rank}`);
+      if (!prev && before) bits.push('new in the top results since last check');
+      return '- ' + bits.join(', ');
+    });
+    const mine = [];
+    if (before && before.local_pack_position !== myPos) mine.push(`This business moved from ${before.local_pack_position ? '#' + before.local_pack_position : 'outside the results'} to ${myPos ? '#' + myPos : 'outside the results'}.`);
+    if (before && before.review_count != null && now.review_count != null && before.review_count !== now.review_count) mine.push(`This business went from ${before.review_count} to ${now.review_count} reviews.`);
+    return `Who ranks ${above.length ? 'above them' : 'at the top'} for "${listing.keyword}" (latest check, ${new Date(now.checked_at).toISOString().slice(0, 10)}):\n${lines.join('\n')}${mine.length ? '\n' + mine.join(' ') : ''}`;
+  } catch (e) {
+    return '';
+  }
+}
+
 // Fills a round with steps that fit the 2-hour window.
 function aetherPickRound(candidates, excludeKeys) {
   const picked = [];
@@ -13718,6 +13782,7 @@ function aetherPickRound(candidates, excludeKeys) {
 // Aether's own words: a short intro and a business-specific "why" for each
 // step. If the AI is unavailable, the built-in wording above is used.
 async function aetherWrite(listing, facts, steps, round) {
+  const compFacts = await aetherCompetitorFacts(listing);
   const fallbackIntro = steps.length
     ? `Here is your plan${round > 1 ? ' for the next stretch' : ' for today'}: ${steps.length} step${steps.length === 1 ? '' : 's'}, about ${steps.reduce((a, s) => a + s.minutes, 0)} minutes. Go in order. I will check off each one as you finish it.`
     : 'You are all caught up. Nothing important is waiting right now.';
@@ -13730,7 +13795,7 @@ Area: ${listing.location}
 Main search they want to win: "${listing.keyword}"
 Current Google Maps position: ${facts.rank == null ? 'not in the top results yet' : '#' + facts.rank}${facts.previousRank != null && facts.rank != null && facts.previousRank !== facts.rank ? ` (was #${facts.previousRank})` : ''}
 Google reviews: ${facts.reviews == null ? 'unknown' : facts.reviews}${facts.rating ? ', ' + facts.rating + ' stars' : ''}
-This is ${round > 1 ? 'a follow-up round (they chose to keep going)' : "today's plan"}.
+${compFacts ? compFacts + '\nWhen a step is about rankings or reviews, use these real competitor facts (name the business and the numbers).\n' : ''}This is ${round > 1 ? 'a follow-up round (they chose to keep going)' : "today's plan"}.
 
 Steps, in order:
 ${steps.map((s, i) => `${i + 1}. key=${s.key} | ${s.title} | ${s.why}`).join('\n')}
@@ -14020,7 +14085,7 @@ const AETHER_RHP_GUIDE = `RankHighPro tools on the customer's dashboard, step by
 - Ad Maker (video ads), AI Ad Campaigns (Facebook/Instagram/Google ads), text message campaigns through the customer's own Twilio, Backlink Building (Pro).
 - The AI Assistant card answers deeper questions and reads screenshots.`;
 
-app.post('/api/aether/:listingId/chat', requireAuth, async (req, res) => {
+const aetherChatHandler = async (req, res) => {
   try {
     const listing = await aetherGuard(req, res);
     if (!listing) return;
@@ -14052,6 +14117,7 @@ app.post('/api/aether/:listingId/chat', requireAuth, async (req, res) => {
       [listing.id, req.customer.id]
     );
     const steps = (sess.rows[0] && sess.rows[0].steps) || [];
+    const compFacts = await aetherCompetitorFacts(listing);
     const planText = steps.length
       ? steps.map((x, i) => `${i + 1}. ${x.title} — ${x.status === 'todo' ? 'not done yet' : x.status === 'skipped' ? 'moved to tomorrow' : 'done'}`).join('\n')
       : "They haven't started today's plan yet (the Plan my day button starts it).";
@@ -14065,6 +14131,8 @@ Google Maps position: ${facts.rank == null ? 'not in the top results yet' : '#' 
 Google reviews: ${facts.reviews == null ? 'unknown' : facts.reviews}${facts.rating ? ', ' + facts.rating + ' stars' : ''}
 Plan: ${listing.plan}
 
+${compFacts || 'No competitor data saved yet (it fills in after the next ranking check).'}
+
 Today's plan:
 ${planText}
 
@@ -14073,11 +14141,12 @@ ${AETHER_RHP_GUIDE}
 How to answer:
 - Plain text only: no markdown, no asterisks, no # headings. Simple dashes are fine for short lists.
 - Short, plain sentences, 2 to 5 sentences unless they ask for more. No jargon (never say SEO, NAP, schema, SERP, citations or GBP). Warm and direct, not salesy.
+- When they ask why they dropped or how to pass someone, use the real competitor facts above: name the business, the numbers and what changed. Don't guess at reasons the data doesn't show; say what the data shows and what's most likely.
 - Use their business details above when it helps. Point them to the exact RankHighPro tool and what to tap.
 - You can't press buttons or change anything yourself. To approve, skip or finish a step they use the buttons in the plan, or say "next", "skip" or "approve".
 - Never promise a specific ranking or result. Never tell them to change their business name, address, phone, hours or categories to rank (that can get a Google listing suspended); if they ask, explain the risk.
 - If you don't know something about their account, say so and suggest the AI Assistant card or support.
-- Off-topic questions: answer briefly and steer back to growing their business.`;
+- Off-topic questions: answer briefly and steer back to growing their business.${req.body && req.body.sms ? '\n- This is a TEXT MESSAGE: reply in under 300 characters, plain text, no lists.' : ''}`;
 
     let out = await chatWithClaude(system, history, message);
     if (!out || !out.reply) out = await AI_PROVIDERS.chatgpt.run(system, history, message);
@@ -14088,10 +14157,11 @@ How to answer:
     console.error('aether chat error:', err.message);
     res.status(500).json({ error: 'Aether could not answer right now. Try again in a minute.' });
   }
-});
+};
+app.post('/api/aether/:listingId/chat', requireAuth, aetherChatHandler);
 
 // POST /api/aether/:listingId/start — lays out today's plan.
-app.post('/api/aether/:listingId/start', requireAuth, async (req, res) => {
+const aetherStartHandler = async (req, res) => {
   try {
     const listing = await aetherGuard(req, res);
     if (!listing) return;
@@ -14126,7 +14196,8 @@ app.post('/api/aether/:listingId/start', requireAuth, async (req, res) => {
     console.error('aether start error:', err.message);
     res.status(500).json({ error: 'Aether could not make a plan right now. Please try again in a minute.' });
   }
-});
+};
+app.post('/api/aether/:listingId/start', requireAuth, aetherStartHandler);
 
 // POST /api/aether/:listingId/continue — "keep going": opens another
 // 2-hour window and adds the next steps.
@@ -14160,7 +14231,7 @@ app.post('/api/aether/:listingId/continue', requireAuth, async (req, res) => {
 });
 
 // POST /api/aether/:listingId/step  Body: { key, action: 'done' | 'skip' | 'undo' }
-app.post('/api/aether/:listingId/step', requireAuth, async (req, res) => {
+const aetherStepHandler = async (req, res) => {
   try {
     const listing = await aetherGuard(req, res);
     if (!listing) return;
@@ -14187,6 +14258,323 @@ app.post('/api/aether/:listingId/step', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('aether step error:', err.message);
     res.status(500).json({ error: 'Could not update that step.' });
+  }
+};
+app.post('/api/aether/:listingId/step', requireAuth, aetherStepHandler);
+
+// ===========================================================================
+// AETHER BY TEXT
+// Customers who opt in get one text a day with their plan from RankHighPro's
+// own number (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_PHONE_NUMBER in
+// Railway). They can reply:
+//   YES   -> approve (and post, if Google is connected) the item in the text
+//   SKIP  -> move today's first step to tomorrow
+//   a photo -> Aether writes a Google post for it and texts it back to approve
+//   STOP  -> no more texts (HELP -> help)
+//   anything else -> Aether answers like the chat box, in under 300 characters
+// Twilio sends replies to POST /api/aether/sms (set as the number's
+// "A message comes in" webhook). Every request is checked against Twilio's
+// signature so nobody else can fake a reply.
+// ===========================================================================
+function aetherSmsEnabled() {
+  return !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER);
+}
+
+function normalizeUsPhone(raw) {
+  const d = String(raw || '').replace(/\D/g, '');
+  if (d.length === 10) return '+1' + d;
+  if (d.length === 11 && d[0] === '1') return '+' + d;
+  return null;
+}
+
+function twilioSignatureOk(req) {
+  const sig = req.get('X-Twilio-Signature') || '';
+  const url = process.env.AETHER_SMS_WEBHOOK_URL || `${BACKEND_URL}/api/aether/sms`;
+  const params = req.body || {};
+  const data = url + Object.keys(params).sort().map((k) => k + params[k]).join('');
+  const expected = crypto.createHmac('sha1', process.env.TWILIO_AUTH_TOKEN || '').update(Buffer.from(data, 'utf8')).digest('base64');
+  return sig.length === expected.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+}
+
+function xmlEscape(t) {
+  return String(t || '').replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+}
+
+// Runs one of the dashboard's own handlers for this customer, so a text
+// reply does exactly what the button does (same checks, same safety).
+function aetherRunHandler(handler, customer, params, body) {
+  return new Promise((resolve) => {
+    const res = {
+      statusCode: 200,
+      status(c) { this.statusCode = c; return this; },
+      set() { return this; },
+      json(o) { resolve({ status: this.statusCode, body: o }); },
+      send(o) { resolve({ status: this.statusCode, body: o }); },
+      end() { resolve({ status: this.statusCode, body: null }); },
+    };
+    Promise.resolve(handler({ params, body: body || {}, customer, query: {}, get: () => '' }, res))
+      .catch((e) => resolve({ status: 500, body: { error: e.message } }));
+  });
+}
+
+async function aetherSmsCustomer(phone) {
+  const r = await pool.query(
+    `SELECT id, email, first_name, plan, status, aether_sms_phone, aether_sms_status, aether_sms_pending
+       FROM customers WHERE aether_sms_phone = $1 ORDER BY id DESC LIMIT 1`,
+    [phone]
+  );
+  return r.rows[0] || null;
+}
+
+async function aetherFirstListing(customerId) {
+  const r = await pool.query(`SELECT * FROM tracked_listings WHERE customer_id = $1 ORDER BY id ASC LIMIT 1`, [customerId]);
+  return r.rows[0] || null;
+}
+
+const AETHER_SMS_FOOTER = 'Reply STOP to opt out.';
+const AETHER_SMS_HELP = 'RankHighPro Aether: daily plan texts, up to 3 msgs/day. Reply YES to approve, SKIP to move a step, or text a job photo. Help: rankhighpro.com/dashboard. Msg & data rates may apply. Reply STOP to opt out.';
+
+// GET /api/aether/sms/status — what the dashboard shows in "Get Aether by text".
+app.get('/api/aether/sms/status', requireAuth, async (req, res) => {
+  try {
+    const r = await pool.query(`SELECT aether_sms_phone, aether_sms_status FROM customers WHERE id = $1`, [req.customer.id]);
+    const row = r.rows[0] || {};
+    res.json({ available: aetherSmsEnabled(), phone: row.aether_sms_phone || null, status: row.aether_sms_status || 'off' });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load text settings.' });
+  }
+});
+
+// POST /api/aether/sms/optin  Body: { phone, consent: true }
+// Saves the number and sends a confirm text. Texts only start after the
+// customer replies YES to that confirm (double opt-in).
+app.post('/api/aether/sms/optin', requireAuth, async (req, res) => {
+  try {
+    if (!aetherSmsEnabled()) return res.status(503).json({ error: 'Aether texts are coming soon.' });
+    if (req.body?.consent !== true) return res.status(400).json({ error: 'Please check the box to agree to get texts.' });
+    const phone = normalizeUsPhone(req.body?.phone);
+    if (!phone) return res.status(400).json({ error: 'Enter a 10-digit US mobile number.' });
+    const { plan, status } = await getCustomerPlanStatus(req.customer.id);
+    if (status !== 'active' || !plan) return res.status(403).json({ error: 'Aether texts are available on an active plan.' });
+    await pool.query(
+      `UPDATE customers SET aether_sms_phone = $1, aether_sms_status = 'pending', aether_sms_consent_at = now(), aether_sms_pending = NULL WHERE id = $2`,
+      [phone, req.customer.id]
+    );
+    await sendSms(phone, 'RankHighPro: Reply YES to get your daily Aether plan by text (up to 3 msgs/day). Msg & data rates may apply. Reply HELP for help, STOP to opt out.');
+    await aetherLog(req.customer.id, null, null, 'sms_optin_sent');
+    res.json({ phone, status: 'pending' });
+  } catch (err) {
+    console.error('aether sms optin error:', err.message);
+    res.status(500).json({ error: 'Could not send the confirm text right now.' });
+  }
+});
+
+// POST /api/aether/sms/off — stop texts from the dashboard.
+app.post('/api/aether/sms/off', requireAuth, async (req, res) => {
+  try {
+    await pool.query(`UPDATE customers SET aether_sms_status = 'off', aether_sms_pending = NULL WHERE id = $1`, [req.customer.id]);
+    res.json({ status: 'off' });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not turn texts off right now.' });
+  }
+});
+
+// Picks what today's text is about and remembers what YES would approve.
+async function aetherComposeDailyText(customer) {
+  const listing = await aetherFirstListing(customer.id);
+  if (!listing) return null;
+  const who = { id: customer.id, email: customer.email };
+  const started = await aetherRunHandler(aetherStartHandler, who, { listingId: String(listing.id) });
+  const session = started.body && started.body.session;
+  const steps = (session && session.steps) || [];
+  const todo = steps.filter((x) => x.status === 'todo');
+  const hi = customer.first_name ? `Hi ${customer.first_name}` : 'Hi';
+  if (!todo.length) return { text: `${hi}, Aether here. You're all caught up today. Nice work! ${AETHER_SMS_FOOTER}`, pending: null };
+  const minutes = todo.reduce((a, x) => a + (x.minutes || 0), 0);
+  const approvable = todo.find((x) => x.kind === 'approve_post' || x.kind === 'approve_reply' || x.kind === 'publish_post');
+  let text = `${hi}, Aether here. ${todo.length} thing${todo.length === 1 ? '' : 's'} today, about ${minutes} min.`;
+  let pending = null;
+  if (approvable) {
+    const words = approvable.preview && (approvable.preview.post || approvable.preview.reply) || '';
+    const clip = words.length > 220 ? words.slice(0, 217) + '...' : words;
+    text += ` ${approvable.title}:\n"${clip}"\nReply YES to ${approvable.kind === 'approve_reply' ? 'post this reply' : 'approve it'}${approvable.canPublish || approvable.kind !== 'approve_post' ? ' on Google' : ''}.`;
+    pending = { listingId: listing.id, key: approvable.key, kind: approvable.kind, refId: approvable.refId, canPublish: !!approvable.canPublish, at: new Date().toISOString() };
+  } else {
+    text += ` First up: ${todo[0].title}. Reply SKIP to move it to tomorrow.`;
+    pending = { listingId: listing.id, key: todo[0].key, kind: 'go', at: new Date().toISOString() };
+  }
+  text += ` Full plan: rankhighpro.com/dashboard ${AETHER_SMS_FOOTER}`;
+  return { text, pending };
+}
+
+// 9:12 AM US Central every day: send the plan to everyone who opted in.
+async function runAetherDailyTexts() {
+  if (!aetherSmsEnabled()) return;
+  try {
+    const r = await pool.query(
+      `SELECT id, email, first_name, aether_sms_phone FROM customers
+        WHERE aether_sms_status = 'on' AND aether_sms_phone IS NOT NULL AND status = 'active' AND plan IS NOT NULL AND plan <> 'fullservice'`
+    );
+    for (const c of r.rows) {
+      try {
+        const msg = await aetherComposeDailyText(c);
+        if (!msg) continue;
+        await pool.query(`UPDATE customers SET aether_sms_pending = $1 WHERE id = $2`, [msg.pending ? JSON.stringify(msg.pending) : null, c.id]);
+        await sendSms(c.aether_sms_phone, msg.text);
+        await aetherLog(c.id, msg.pending ? msg.pending.listingId : null, msg.pending ? msg.pending.key : null, 'sms_daily');
+      } catch (e) {
+        console.error(`aether daily text failed for customer ${c.id}:`, e.message);
+      }
+    }
+  } catch (err) {
+    console.error('aether daily texts error:', err.message);
+  }
+}
+cron.schedule('12 9 * * *', runAetherDailyTexts, { timezone: 'America/Chicago' });
+
+// A photo the owner texted in becomes a draft Google post with a caption
+// Aether writes. Nothing posts until they reply YES.
+async function aetherPhotoToPost(customer, mediaUrl, mediaType, note) {
+  const listing = await aetherFirstListing(customer.id);
+  if (!listing) return { reply: 'Add your business on the dashboard first, then text me your photo again.' };
+  if (!/^image\/(jpeg|jpg|png|webp)$/i.test(mediaType || '')) return { reply: 'I can only use photos (JPG or PNG). Try sending it as a regular photo.' };
+  const auth = Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64');
+  const img = await fetch(mediaUrl, { headers: { Authorization: `Basic ${auth}` }, signal: timeoutSignal(30000) });
+  if (!img.ok) return { reply: "I couldn't open that photo. Please try sending it again." };
+  const buf = Buffer.from(await img.arrayBuffer());
+  if (buf.length > 5 * 1024 * 1024) return { reply: 'That photo is too big. Try a smaller one (under 5 MB).' };
+  const b64 = buf.toString('base64');
+  const system = `You write short Google Business posts for ${listing.business_name}, a ${listing.business_category || listing.keyword} business in ${listing.location}. Write 2 to 3 friendly sentences about the job in the photo for a Google post. Mention the type of work and ${listing.location} naturally. End with a short call to action (call or book). No hashtags, no emojis, no prices or promises, never mention the customer's name or address. Plain text only. Reply with only the post.`;
+  const ask = note ? `The owner said about this photo: "${String(note).slice(0, 300)}"` : 'Here is a photo from a recent job.';
+  let out = await chatWithClaude(system, [], ask, b64, mediaType);
+  if (!out || !out.reply) out = await AI_PROVIDERS.chatgpt.run(system, [], ask, b64, mediaType);
+  if (!out || !out.reply) return { reply: "I got your photo but couldn't write the post right now. It's saved, so try again in a few minutes." };
+  const caption = out.reply.replace(/\*\*/g, '').trim().slice(0, 1400);
+  const saved = await pool.query(
+    `INSERT INTO gbp_posts (tracked_listing_id, content, status, image_base64) VALUES ($1, $2, 'pending', $3) RETURNING id`,
+    [listing.id, caption, b64]
+  );
+  const linked = !!listing.gbp_location_name;
+  await pool.query(`UPDATE customers SET aether_sms_pending = $1 WHERE id = $2`, [
+    JSON.stringify({ listingId: listing.id, key: `approve_post:${saved.rows[0].id}`, kind: 'approve_post', refId: saved.rows[0].id, canPublish: linked, at: new Date().toISOString() }),
+    customer.id,
+  ]);
+  await aetherLog(customer.id, listing.id, `approve_post:${saved.rows[0].id}`, 'sms_photo_post');
+  const clip = caption.length > 300 ? caption.slice(0, 297) + '...' : caption;
+  return { reply: `Great photo! Here's your Google post:\n"${clip}"\nReply YES to ${linked ? 'post it on Google' : 'approve it'}, or edit it on your dashboard.` };
+}
+
+async function aetherSmsYes(customer) {
+  const p = customer.aether_sms_pending;
+  if (!p || !p.refId || (Date.now() - new Date(p.at).getTime()) > 36 * 3600 * 1000) {
+    return "There's nothing waiting for a YES right now. Your full plan is at rankhighpro.com/dashboard";
+  }
+  const who = { id: customer.id, email: customer.email };
+  await pool.query(`UPDATE customers SET aether_sms_pending = NULL WHERE id = $1`, [customer.id]);
+  if (p.kind === 'approve_reply') {
+    const r = await aetherRunHandler(reviewReplyPublishHandler, who, { id: String(p.refId) }, {});
+    if (r.status >= 300) return `I couldn't post that reply: ${(r.body && r.body.error) || 'please try from your dashboard'}`;
+    await aetherLog(customer.id, p.listingId, p.key, 'sms_yes_reply');
+    return 'Done! Your reply is posted on Google.';
+  }
+  if (p.kind === 'approve_post' || p.kind === 'publish_post') {
+    if (p.kind === 'approve_post') {
+      const a = await aetherRunHandler(gbpApproveHandler, who, { id: String(p.refId) });
+      if (a.status >= 300) return `I couldn't approve that post: ${(a.body && a.body.error) || 'please try from your dashboard'}`;
+    }
+    if (!p.canPublish && p.kind === 'approve_post') {
+      await aetherLog(customer.id, p.listingId, p.key, 'sms_yes_approve');
+      return 'Approved! Connect Google on your dashboard so I can post these for you automatically.';
+    }
+    const pub = await aetherRunHandler(gbpPublishHandler, who, { id: String(p.refId) });
+    if (pub.status >= 300) return `Approved, but I couldn't post it to Google yet: ${(pub.body && pub.body.error) || 'please try from your dashboard'}`;
+    await aetherLog(customer.id, p.listingId, p.key, 'sms_yes_post');
+    return 'Done! Your post is live on Google.';
+  }
+  return "That step is one you do on the dashboard. Tap Take me there: rankhighpro.com/dashboard";
+}
+
+async function aetherSmsSkip(customer) {
+  const p = customer.aether_sms_pending;
+  const listing = p && p.listingId ? { id: p.listingId } : await aetherFirstListing(customer.id);
+  if (!listing) return 'Nothing to skip right now.';
+  const who = { id: customer.id, email: customer.email };
+  let key = p && p.key;
+  if (!key) {
+    const s = await pool.query(`SELECT steps FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 ORDER BY started_at DESC LIMIT 1`, [listing.id, customer.id]);
+    const first = ((s.rows[0] && s.rows[0].steps) || []).find((x) => x.status === 'todo');
+    key = first && first.key;
+  }
+  if (!key) return "You're all caught up. Nothing to skip!";
+  const r = await aetherRunHandler(aetherStepHandler, who, { listingId: String(listing.id) }, { key, action: 'skip' });
+  await pool.query(`UPDATE customers SET aether_sms_pending = NULL WHERE id = $1`, [customer.id]);
+  if (r.status >= 300) return "I couldn't move that step. You can skip it on your dashboard.";
+  return "Okay, I moved it to tomorrow. I'll put it first on tomorrow's plan.";
+}
+
+app.post('/api/aether/sms', express.urlencoded({ extended: false }), async (req, res) => {
+  const reply = (text) => {
+    res.set('Content-Type', 'text/xml');
+    res.send(text ? `<Response><Message>${xmlEscape(text)}</Message></Response>` : '<Response></Response>');
+  };
+  try {
+    if (!aetherSmsEnabled() || !twilioSignatureOk(req)) return res.status(403).end();
+    const from = normalizeUsPhone(req.body.From);
+    const text = String(req.body.Body || '').trim();
+    const word = text.toUpperCase().replace(/[^A-Z ]/g, '').trim();
+    const customer = from ? await aetherSmsCustomer(from) : null;
+    if (!customer) return reply('This number isn\'t linked to a RankHighPro account. Turn on Aether texts from your dashboard: rankhighpro.com/dashboard');
+
+    if (['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT'].includes(word)) {
+      await pool.query(`UPDATE customers SET aether_sms_status = 'off', aether_sms_pending = NULL WHERE id = $1`, [customer.id]);
+      await aetherLog(customer.id, null, null, 'sms_stop');
+      return reply(''); // Twilio sends its own STOP confirmation
+    }
+    if (['START', 'UNSTOP'].includes(word)) {
+      await pool.query(`UPDATE customers SET aether_sms_status = 'on' WHERE id = $1`, [customer.id]);
+      return reply("You're back on. I'll text your plan each morning. Reply STOP to opt out.");
+    }
+    if (word === 'HELP' || word === 'INFO') return reply(AETHER_SMS_HELP);
+    if (customer.status !== 'active' || !customer.plan) return reply('Aether texts are paused because your RankHighPro plan is not active. Visit rankhighpro.com/dashboard');
+
+    if (customer.aether_sms_status === 'pending') {
+      if (['YES', 'Y', 'YEP', 'YEAH', 'OK', 'OKAY'].includes(word)) {
+        await pool.query(`UPDATE customers SET aether_sms_status = 'on' WHERE id = $1`, [customer.id]);
+        await aetherLog(customer.id, null, null, 'sms_optin_confirmed');
+        return reply(`You're set${customer.first_name ? ', ' + customer.first_name : ''}! I'll text your plan each morning. Reply YES to approve things, SKIP to move a step, or text me a job photo and I'll turn it into a Google post. Reply STOP to opt out.`);
+      }
+      return reply('Reply YES to start getting your daily Aether plan by text, or STOP to opt out.');
+    }
+    if (customer.aether_sms_status !== 'on') return reply('Aether texts are off. Turn them on from your dashboard: rankhighpro.com/dashboard');
+
+    const numMedia = parseInt(req.body.NumMedia || '0', 10) || 0;
+    if (numMedia > 0) {
+      // Writing the caption can take a while, so answer Twilio right away
+      // and text the post back when it's ready.
+      reply('Got your photo! Writing your Google post now...');
+      const out = await aetherPhotoToPost(customer, req.body.MediaUrl0, req.body.MediaContentType0, text).catch((e) => {
+        console.error('aether photo error:', e.message);
+        return { reply: "I got your photo but couldn't make the post right now. Please try again in a few minutes." };
+      });
+      await sendSms(customer.aether_sms_phone, out.reply);
+      return;
+    }
+    if (['YES', 'Y', 'YEP', 'YEAH', 'APPROVE', 'POST IT', 'OK', 'OKAY'].includes(word)) return reply(await aetherSmsYes(customer));
+    if (['SKIP', 'LATER', 'TOMORROW'].includes(word)) return reply(await aetherSmsSkip(customer));
+    if (['NO', 'NOPE'].includes(word)) {
+      await pool.query(`UPDATE customers SET aether_sms_pending = NULL WHERE id = $1`, [customer.id]);
+      return reply('No problem, nothing was posted. You can edit it on your dashboard.');
+    }
+
+    // Anything else: answer it like the chat box, short enough for a text.
+    const listing = await aetherFirstListing(customer.id);
+    if (!listing || !text) return reply('Text me a question, YES, SKIP, or a job photo.');
+    const r = await aetherRunHandler(aetherChatHandler, { id: customer.id, email: customer.email }, { listingId: String(listing.id) }, { message: text, history: [], sms: true });
+    const answer = r.body && (r.body.reply || r.body.error) || "I couldn't answer that right now.";
+    return reply(String(answer).replace(/\*\*/g, '').slice(0, 600));
+  } catch (err) {
+    console.error('aether sms webhook error:', err.message);
+    if (!res.headersSent) reply('Something went wrong on our end. Please try again, or use your dashboard.');
   }
 });
 
