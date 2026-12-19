@@ -13994,6 +13994,94 @@ app.post('/api/aether/name', requireAuth, async (req, res) => {
   }
 });
 
+// POST /api/aether/:listingId/chat  Body: { message, history: [{role, content}] }
+// Text chat with Aether. It knows this business, today's plan and what each
+// RankHighPro tool does. It only explains and guides; it can't change
+// anything (all approvals still happen with the buttons).
+const AETHER_CHAT_PER_DAY = 60;
+const AETHER_RHP_GUIDE = `RankHighPro tools on the customer's dashboard, step by step:
+- Step 1, Connect your accounts: connect Google Business Profile so approved posts and review replies go straight to Google.
+- Step 2, rankings: tracks where the business shows on Google Maps for its main search and extra searches; the Website Tracker follows regular Google search for the website.
+- Review link and Request a review: save the Google review link, then add happy customers and RankHighPro sends them the review ask.
+- Google posts: "Generate a post + photo" writes a weekly post; the owner approves it before it goes live.
+- Review Replies: drafts replies to new Google reviews; good ones can be approved in one tap, unhappy ones should be edited by the owner first.
+- Keyword Opportunities: searches people really make nearby that the business could rank for, with wording to use; extra keywords can be tracked here.
+- Beat This Competitor: side-by-side with a business ranking above them and a plan to pass them.
+- Citation Building: a checklist of directories (Yelp, Apple Maps, Bing and more) to list the business on with the same name, address and phone.
+- Website check: checks the website for Google and gives one copy-and-paste fix for the platform it's built on.
+- AI visibility: checks whether ChatGPT, Gemini, Perplexity, Grok and Claude mention the business.
+- Ad Maker (video ads), AI Ad Campaigns (Facebook/Instagram/Google ads), text message campaigns through the customer's own Twilio, Backlink Building (Pro).
+- The AI Assistant card answers deeper questions and reads screenshots.`;
+
+app.post('/api/aether/:listingId/chat', requireAuth, async (req, res) => {
+  try {
+    const listing = await aetherGuard(req, res);
+    if (!listing) return;
+    const message = String(req.body?.message || '').trim().slice(0, 1500);
+    if (!message) return res.status(400).json({ error: 'Type a message first.' });
+    const used = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM aether_log WHERE customer_id = $1 AND action = 'chat' AND created_at > now() - interval '24 hours'`,
+      [req.customer.id]
+    );
+    if (used.rows[0].n >= AETHER_CHAT_PER_DAY) {
+      return res.status(429).json({ error: "We've talked a lot today! I'll be ready to chat again tomorrow. Your plan and buttons still work." });
+    }
+    const history = (Array.isArray(req.body?.history) ? req.body.history : [])
+      .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
+      .slice(-12)
+      .map((h) => ({ role: h.role, content: h.content.slice(0, 1500) }))
+      // Claude needs turns to alternate and start with the customer.
+      .reduce((acc, h) => {
+        if (acc.length && acc[acc.length - 1].role === h.role) acc[acc.length - 1].content += '\n' + h.content;
+        else acc.push({ ...h });
+        return acc;
+      }, []);
+    while (history.length && history[0].role !== 'user') history.shift();
+    if (history.length && history[history.length - 1].role === 'user') history.pop();
+
+    const { facts } = await aetherCandidates(listing);
+    const sess = await pool.query(
+      `SELECT steps FROM aether_sessions WHERE tracked_listing_id = $1 AND customer_id = $2 AND started_at > now() - interval '18 hours' ORDER BY started_at DESC LIMIT 1`,
+      [listing.id, req.customer.id]
+    );
+    const steps = (sess.rows[0] && sess.rows[0].steps) || [];
+    const planText = steps.length
+      ? steps.map((x, i) => `${i + 1}. ${x.title} — ${x.status === 'todo' ? 'not done yet' : x.status === 'skipped' ? 'moved to tomorrow' : 'done'}`).join('\n')
+      : "They haven't started today's plan yet (the Plan my day button starts it).";
+    const system = `You are Aether, the friendly guide inside RankHighPro, a tool that helps local service businesses rank higher on Google Maps and get more calls. You're chatting by text with the owner${listing.first_name ? `, ${listing.first_name}` : ''}.
+
+Their business: ${listing.business_name}
+Type of work: ${listing.business_category || listing.keyword}
+Area: ${listing.location}
+Main search they want to win: "${listing.keyword}"
+Google Maps position: ${facts.rank == null ? 'not in the top results yet' : '#' + facts.rank}${facts.previousRank != null && facts.rank != null && facts.previousRank !== facts.rank ? ` (was #${facts.previousRank})` : ''}
+Google reviews: ${facts.reviews == null ? 'unknown' : facts.reviews}${facts.rating ? ', ' + facts.rating + ' stars' : ''}
+Plan: ${listing.plan}
+
+Today's plan:
+${planText}
+
+${AETHER_RHP_GUIDE}
+
+How to answer:
+- Short, plain sentences, 2 to 5 sentences unless they ask for more. No jargon (never say SEO, NAP, schema, SERP, citations or GBP). Warm and direct, not salesy.
+- Use their business details above when it helps. Point them to the exact RankHighPro tool and what to tap.
+- You can't press buttons or change anything yourself. To approve, skip or finish a step they use the buttons in the plan, or say "next", "skip" or "approve".
+- Never promise a specific ranking or result. Never tell them to change their business name, address, phone, hours or categories to rank (that can get a Google listing suspended); if they ask, explain the risk.
+- If you don't know something about their account, say so and suggest the AI Assistant card or support.
+- Off-topic questions: answer briefly and steer back to growing their business.`;
+
+    let out = await chatWithClaude(system, history, message);
+    if (!out || !out.reply) out = await AI_PROVIDERS.chatgpt.run(system, history, message);
+    if (!out || !out.reply) return res.status(502).json({ error: 'Aether is thinking too hard right now. Try again in a minute.' });
+    await aetherLog(req.customer.id, listing.id, null, 'chat');
+    res.json({ reply: out.reply.slice(0, 3000) });
+  } catch (err) {
+    console.error('aether chat error:', err.message);
+    res.status(500).json({ error: 'Aether could not answer right now. Try again in a minute.' });
+  }
+});
+
 // POST /api/aether/:listingId/start — lays out today's plan.
 app.post('/api/aether/:listingId/start', requireAuth, async (req, res) => {
   try {
