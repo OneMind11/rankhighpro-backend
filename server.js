@@ -558,7 +558,7 @@ async function initDb() {
   // Which Google listing (accounts/X/locations/Y) each RankHighPro listing
   // posts to, plus what happened when we posted or replied on Google.
   await pool.query(`ALTER TABLE tracked_listings ADD COLUMN IF NOT EXISTS gbp_location_name TEXT;`);
-  // When the 7-day free trial ends (NULL = not on a trial). Video ads stay
+  // When the 14-day free trial ends (NULL = not on a trial). Video ads stay
   // locked until then, because each video costs real money to make.
   await pool.query(`ALTER TABLE customers ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ;`);
   await pool.query(`ALTER TABLE tracked_listings ADD COLUMN IF NOT EXISTS gbp_location_title TEXT;`);
@@ -1063,7 +1063,37 @@ async function initDb() {
     );
     CREATE INDEX IF NOT EXISTS aether_sessions_listing_idx ON aether_sessions (tracked_listing_id, started_at DESC);
     ALTER TABLE customers ADD COLUMN IF NOT EXISTS first_name TEXT;
+    ALTER TABLE customers ADD COLUMN IF NOT EXISTS trial_reminder_sent_at TIMESTAMPTZ;
+    -- One free trial per business: remembered even after an account is
+    -- cancelled, so the same business can't start trial after trial.
+    CREATE TABLE IF NOT EXISTS listing_adds (
+      id SERIAL PRIMARY KEY,
+      customer_id INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS listing_adds_customer_idx ON listing_adds (customer_id, created_at);
+    CREATE TABLE IF NOT EXISTS trial_businesses (
+      business_key TEXT PRIMARY KEY,
+      customer_id INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
     ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_phone TEXT;
+    CREATE TABLE IF NOT EXISTS meta_connections (
+      customer_id INTEGER PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
+      fb_user_id TEXT,
+      user_token_enc TEXT,
+      pages_enc TEXT,
+      page_id TEXT,
+      page_name TEXT,
+      page_token_enc TEXT,
+      ig_user_id TEXT,
+      ig_username TEXT,
+      connected_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    ALTER TABLE social_media_posts ADD COLUMN IF NOT EXISTS posted_fb_at TIMESTAMPTZ;
+    ALTER TABLE social_media_posts ADD COLUMN IF NOT EXISTS posted_ig_at TIMESTAMPTZ;
+    ALTER TABLE social_media_posts ADD COLUMN IF NOT EXISTS fb_post_id TEXT;
+    ALTER TABLE social_media_posts ADD COLUMN IF NOT EXISTS ig_media_id TEXT;
     ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_status TEXT NOT NULL DEFAULT 'off';
     ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_consent_at TIMESTAMPTZ;
     ALTER TABLE customers ADD COLUMN IF NOT EXISTS aether_sms_pending JSONB;
@@ -2699,6 +2729,45 @@ app.post('/api/tracked-listings', requireAuth, async (req, res) => {
     }
 
     const { plan } = await getCustomerPlanStatus(req.customer.id);
+
+    // Plan business limit (and a cap on swapping businesses in and out).
+    {
+      const max = BUSINESS_LIMITS[plan] || 1;
+      const have = await pool.query(`SELECT COUNT(*)::int AS n FROM tracked_listings WHERE customer_id = $1`, [req.customer.id]);
+      if (have.rows[0].n >= max) {
+        return res.status(403).json({
+          code: 'business_limit',
+          error: `Your ${BUSINESS_PLAN_NAMES[plan] || ''} plan covers ${max} business${max === 1 ? '' : 'es'}. Remove one to add another, or upgrade your plan. Managing businesses for clients? Each client needs their own RankHighPro account, and our affiliate program pays you 20% every month for each one you bring.`,
+        });
+      }
+      const recent = await pool.query(`SELECT COUNT(*)::int AS n FROM listing_adds WHERE customer_id = $1 AND created_at > now() - interval '30 days'`, [req.customer.id]);
+      if (recent.rows[0].n >= max + 2) {
+        return res.status(429).json({
+          code: 'business_swap_limit',
+          error: "You've added the most new businesses allowed in 30 days. Message our team from your dashboard if you need help.",
+        });
+      }
+    }
+
+    // Free trial: one business per trial account, and each business only
+    // gets one free trial ever (so nobody can run trial after trial).
+    if (await customerInTrial(req.customer.id)) {
+      const count = await pool.query(`SELECT COUNT(*)::int AS n FROM tracked_listings WHERE customer_id = $1`, [req.customer.id]);
+      if (count.rows[0].n >= TRIAL_MAX_BUSINESSES) {
+        return res.status(403).json({ error: 'During your free trial you can track 1 business. Add more businesses once your plan starts.', code: 'trial_business_limit' });
+      }
+      const keys = [trialBusinessKey(businessName, location, null)];
+      const pid = reviewLink ? extractPlaceIdFromReviewLink(reviewLink) : null;
+      if (pid) keys.push(trialBusinessKey(null, null, pid));
+      const used = await pool.query(`SELECT 1 FROM trial_businesses WHERE business_key = ANY($1) AND customer_id <> $2 LIMIT 1`, [keys, req.customer.id]);
+      if (used.rows.length) {
+        return res.status(409).json({ error: 'This business has already had a RankHighPro free trial. Pick a plan to keep going. Your first payment starts it right away.', code: 'trial_used' });
+      }
+      for (const k of keys) {
+        await pool.query(`INSERT INTO trial_businesses (business_key, customer_id) VALUES ($1, $2) ON CONFLICT (business_key) DO NOTHING`, [k, req.customer.id]);
+      }
+    }
+
     // Exclusivity protects Grow, Pro, and Fully Managed only. Watch is
     // always available, even when a local competitor holds the Grow/Pro
     // spot for this category+area.
@@ -2712,6 +2781,7 @@ app.post('/api/tracked-listings', requireAuth, async (req, res) => {
     // one — same logic used when saving/updating the link later.
     const placeId = reviewLink ? extractPlaceIdFromReviewLink(reviewLink) : null;
 
+    await pool.query(`INSERT INTO listing_adds (customer_id) VALUES ($1)`, [req.customer.id]);
     const result = await pool.query(
       `INSERT INTO tracked_listings (customer_id, business_name, website_url, location, keyword, business_category, review_link, google_place_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
@@ -3235,6 +3305,37 @@ async function getHeygenVoices() {
   }
 }
 
+const TRIAL_DAYS = 14;
+
+// Free-trial safety caps. A no-card trial costs us real money in AI and
+// data, so trial accounts get a smaller monthly allowance than the plan
+// itself (never more than the plan). The full plan unlocks once they pay.
+const TRIAL_CAPS = { aiContent: 2, gbpPosts: 3, socialPosts: 3, supportChat: 30, reviewRequests: 15 };
+const TRIAL_CAP_FIELD = { aiContent: 'aiContentPerMonth', gbpPosts: 'gbpPostsPerMonth', socialPosts: 'socialPostsPerMonth', supportChat: 'supportChatPerMonth', reviewRequests: 'reviewRequestsPerMonth' };
+const TRIAL_WHAT = { aiContent: 'AI ads and X posts', gbpPosts: 'Google posts', socialPosts: 'social media posts', supportChat: 'AI assistant messages', reviewRequests: 'review requests' };
+const TRIAL_MAX_BUSINESSES = 1;
+
+// How many businesses each plan covers. Every business gets its own daily
+// checks, posts and AI work, so one account can't be used to run a whole
+// agency. Customers already over the limit keep what they have; they just
+// can't add more. Swapping businesses in and out is also capped: at most
+// the plan's number + 2 new businesses in any 30 days.
+const BUSINESS_LIMITS = { watch: 1, grow: 2, managed: 3, fullservice: 1 };
+const BUSINESS_PLAN_NAMES = { watch: 'Watch', grow: 'Grow', managed: 'Pro', fullservice: 'Fully Managed' };
+
+async function customerInTrial(customerId) {
+  const r = await pool.query(`SELECT trial_ends_at FROM customers WHERE id = $1 AND trial_ends_at > now()`, [customerId]);
+  return r.rows[0] ? r.rows[0].trial_ends_at : null;
+}
+
+// Same business = same Google listing (place ID) if we have it, otherwise
+// the same name + city, ignoring case, spaces and punctuation.
+function trialBusinessKey(name, location, placeId) {
+  if (placeId) return 'place:' + String(placeId).trim();
+  const norm = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  return 'name:' + norm(name) + '|' + norm(location);
+}
+
 // Looks up a customer's current plan + subscription status.
 async function getCustomerPlanStatus(customerId) {
   const result = await pool.query(`SELECT plan, status FROM customers WHERE id = $1`, [customerId]);
@@ -3253,6 +3354,27 @@ async function countRows(query, params) {
 // { allowed: false, error: '...' } — never throws, so callers can just
 // check `.allowed` and respond.
 async function checkFeatureAllowed(customerId, feature) {
+  const trialEnds = TRIAL_CAPS[feature] != null ? await customerInTrial(customerId) : null;
+  if (!trialEnds) return checkFeatureAllowedFor(customerId, feature, null);
+  const { plan } = await getCustomerPlanStatus(customerId);
+  const base = TIER_LIMITS[plan] || TIER_LIMITS.watch;
+  const field = TRIAL_CAP_FIELD[feature];
+  const planLimit = base[field];
+  const cap = planLimit == null ? TRIAL_CAPS[feature] : Math.min(planLimit, TRIAL_CAPS[feature]);
+  const result = await checkFeatureAllowedFor(customerId, feature, { ...base, [field]: cap, fairUse: [] });
+  if (!result.allowed && cap > 0 && !/not active/.test(result.error || '')) {
+    const day = new Date(trialEnds).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
+    return {
+      allowed: false,
+      trial: true,
+      trialEndsAt: trialEnds,
+      error: `During your free trial you can use up to ${cap} ${TRIAL_WHAT[feature]}. Your plan's full amount unlocks when you add a card and your plan starts (your trial ends ${day}).`,
+    };
+  }
+  return result;
+}
+
+async function checkFeatureAllowedFor(customerId, feature, limitsOverride) {
   const { plan, status } = await getCustomerPlanStatus(customerId);
 
   if (status !== 'active') {
@@ -3262,7 +3384,7 @@ async function checkFeatureAllowed(customerId, feature) {
     };
   }
 
-  const limits = TIER_LIMITS[plan] || TIER_LIMITS.watch;
+  const limits = limitsOverride || TIER_LIMITS[plan] || TIER_LIMITS.watch;
   // Friendly wording when an "unlimited" plan reaches its fair-use cap.
   const fairUseHit = (what) => ({
     allowed: false,
@@ -3736,17 +3858,28 @@ app.post('/api/create-checkout-session', async (req, res) => {
       });
     }
 
+    // One free trial per email: anyone who has had a RankHighPro
+    // subscription before pays from day one.
+    const hadPlanBefore = existing.rows.length > 0 && !!existing.rows[0].stripe_subscription_id;
+    const giveTrial = plan !== 'fullservice' && !hadPlanBefore;
+
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
       payment_method_types: ['card'],
       customer_email: email,
       metadata: { plan, referral_code, billing },
       allow_promotion_codes: true,
-      // Fully Managed By Us is white-glove, hands-on work on our end from
-      // day one — no free trial on that tier. Every other tier keeps the
-      // standard 7-day trial.
+      // 14-day free trial on Watch, Grow and Pro with NO card needed.
+      // If no card has been added when the trial ends, Stripe cancels the
+      // subscription by itself, so nobody is billed by surprise and nothing
+      // is left unpaid. Fully Managed By Us (hands-on work from day one)
+      // has no trial and always takes a card.
+      ...(giveTrial ? { payment_method_collection: 'if_required' } : {}),
       subscription_data: {
-        ...(plan === 'fullservice' ? {} : { trial_period_days: 7 }),
+        ...(giveTrial ? {
+          trial_period_days: TRIAL_DAYS,
+          trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
+        } : {}),
         // Saved for Meta Conversions API events that happen later (a trial
         // turning into a paid plan), when the visitor isn't on the site.
         metadata: metaCheckoutMetadata(req),
@@ -11218,7 +11351,7 @@ async function sendPlanWelcome(email, plan, trialEndUnix) {
     const dash = `${FRONTEND_URL}/dashboard.html`;
     const planName = (PLANS[plan] && PLANS[plan].name.replace('RankHighPro ', '')) || 'RankHighPro';
     const trialLine = trialEndUnix
-      ? `<p style="font-size:16px; line-height:1.6; color:#333; margin:0 0 10px;">Your 7-day free trial is on. You won't be charged until <strong>${new Date(trialEndUnix * 1000).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</strong>, and you can cancel any time before then from your dashboard.</p>`
+      ? `<p style="font-size:16px; line-height:1.6; color:#333; margin:0 0 10px;">Your 14-day free trial is on, and no card is needed. It runs until <strong>${new Date(trialEndUnix * 1000).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</strong>. To keep RankHighPro after that, add a card from your dashboard before then. If you don't, your trial simply ends and you're never charged.</p>`
       : '';
     const step = (n, title, body) => `
       <tr><td style="padding:12px 0; border-bottom:1px solid #eee; font-family:Arial,Helvetica,sans-serif;">
@@ -13221,10 +13354,11 @@ cron.schedule('23 7 * * *', runWebsiteChecks);
 app.get('/api/connections', requireAuth, async (req, res) => {
   try {
     const g = await pool.query(`SELECT connected_at FROM gbp_connections WHERE customer_id = $1`, [req.customer.id]);
+    const m = await pool.query(`SELECT page_id FROM meta_connections WHERE customer_id = $1`, [req.customer.id]);
     res.json({
       platforms: [
         { key: 'google', name: 'Google Business Profile', what: 'Post to your Google listing and reply to reviews.', available: gbpConnectEnabled(req.customer.email), connected: g.rows.length > 0 },
-        { key: 'facebook', name: 'Facebook & Instagram', what: 'Post to your Facebook Page and Instagram on a schedule.', available: false, connected: false },
+        { key: 'facebook', name: 'Facebook & Instagram', what: 'Post your approved posts to your Facebook Page and Instagram.', available: metaEnabled(), connected: !!(m.rows[0] && m.rows[0].page_id) },
         { key: 'x', name: 'X', what: 'Post to your X account on a schedule.', available: false, connected: false },
         { key: 'googleAds', name: 'Google Ads', what: 'Let us watch your Google ads and send you weekly reports.', available: false, connected: false },
       ],
@@ -14010,7 +14144,9 @@ app.post('/api/aether/speak', requireAuth, async (req, res) => {
     if (!audio) {
       const month = new Date().toISOString().slice(0, 7);
       const used = await pool.query(`SELECT chars FROM aether_voice_usage WHERE customer_id = $1 AND month = $2`, [req.customer.id, month]);
-      const limit = AETHER_VOICE_CHARS_PER_MONTH[plan] || AETHER_VOICE_CHARS_PER_MONTH.watch;
+      const planVoice = AETHER_VOICE_CHARS_PER_MONTH[plan] || AETHER_VOICE_CHARS_PER_MONTH.watch;
+      // About 15 minutes of voice during a free trial.
+      const limit = (await customerInTrial(req.customer.id)) ? Math.min(planVoice, 15000) : planVoice;
       if ((used.rows[0] ? used.rows[0].chars : 0) + text.length > limit) {
         return res.status(429).json({ error: "You've used this month's voice time. Aether's text still works, and voice comes back on the 1st." });
       }
@@ -14095,7 +14231,8 @@ const aetherChatHandler = async (req, res) => {
       `SELECT COUNT(*)::int AS n FROM aether_log WHERE customer_id = $1 AND action = 'chat' AND created_at > now() - interval '24 hours'`,
       [req.customer.id]
     );
-    if (used.rows[0].n >= AETHER_CHAT_PER_DAY) {
+    const chatCap = (await customerInTrial(req.customer.id)) ? 20 : AETHER_CHAT_PER_DAY;
+    if (used.rows[0].n >= chatCap) {
       return res.status(429).json({ error: "We've talked a lot today! I'll be ready to chat again tomorrow. Your plan and buttons still work." });
     }
     const history = (Array.isArray(req.body?.history) ? req.body.history : [])
@@ -14575,6 +14712,350 @@ app.post('/api/aether/sms', express.urlencoded({ extended: false }), async (req,
   } catch (err) {
     console.error('aether sms webhook error:', err.message);
     if (!res.headersSent) reply('Something went wrong on our end. Please try again, or use your dashboard.');
+  }
+});
+
+// ===========================================================================
+// FACEBOOK & INSTAGRAM POSTING (Meta)
+// Turns on when META_APP_ID and META_APP_SECRET are in Railway. Until Meta
+// approves the app, only people with a role on the app (Ty and testers) can
+// connect; that is how the App Review screencast gets recorded.
+//
+// Flow: customer taps Connect -> Facebook's own login screen -> we get a
+// long-lived token -> list their Pages (and the Instagram professional
+// account linked to each) -> they pick one -> approved social posts can be
+// posted to that Page and its Instagram with one tap. Tokens are encrypted
+// at rest. Nothing posts without the customer tapping Post.
+// ===========================================================================
+const META_GRAPH = `https://graph.facebook.com/${META_API_VERSION}`;
+const META_SCOPES = ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts', 'business_management', 'instagram_basic', 'instagram_content_publish'];
+function metaEnabled() { return !!(process.env.META_APP_ID && process.env.META_APP_SECRET); }
+function metaRedirectUri() { return process.env.META_REDIRECT_URI || `${BACKEND_URL}/api/meta/oauth/callback`; }
+
+async function metaGraph(path, { method = 'GET', params = {}, token } = {}) {
+  const qs = new URLSearchParams({ ...params, ...(token ? { access_token: token } : {}) });
+  const url = `${META_GRAPH}/${path}`;
+  const r = method === 'GET'
+    ? await fetch(`${url}?${qs}`, { signal: timeoutSignal(30000) })
+    : await fetch(url, { method, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: qs.toString(), signal: timeoutSignal(60000) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || data.error) {
+    const msg = (data.error && (data.error.error_user_msg || data.error.message)) || `Facebook error ${r.status}`;
+    const err = new Error(msg);
+    err.code = data.error && data.error.code;
+    throw err;
+  }
+  return data;
+}
+
+// Short-lived image links Facebook/Instagram can download. Instagram only
+// accepts JPEG, so PNGs are converted with ffmpeg when it's installed.
+function socialImageToken(postId) {
+  return crypto.createHmac('sha256', process.env.JWT_SECRET || 'rhp').update(`social-image:${postId}`).digest('hex').slice(0, 32);
+}
+app.get('/api/public/social-image/:file', async (req, res) => {
+  try {
+    const id = parseInt(String(req.params.file || '').replace(/\.jpe?g$/i, ''), 10);
+    const t = String(req.query.t || '');
+    const expected = socialImageToken(id);
+    if (!id || t.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(t), Buffer.from(expected))) return res.status(404).end();
+    const row = await pool.query(`SELECT image_base64 FROM social_media_posts WHERE id = $1`, [id]);
+    if (!row.rows[0] || !row.rows[0].image_base64) return res.status(404).end();
+    let img = Buffer.from(row.rows[0].image_base64, 'base64');
+    const isJpeg = img[0] === 0xff && img[1] === 0xd8;
+    if (!isJpeg && ffmpegBin) {
+      const os = require('os'); const fs = require('fs'); const path = require('path');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rhp-img-'));
+      try {
+        fs.writeFileSync(path.join(dir, 'in.png'), img);
+        await runFfmpeg(['-i', path.join(dir, 'in.png'), '-q:v', '3', path.join(dir, 'out.jpg')], 30000);
+        img = fs.readFileSync(path.join(dir, 'out.jpg'));
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    }
+    res.set('Content-Type', img[0] === 0xff && img[1] === 0xd8 ? 'image/jpeg' : 'image/png');
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.send(img);
+  } catch (err) {
+    res.status(500).end();
+  }
+});
+
+// POST /api/meta/oauth/start — returns Facebook's login link.
+app.post('/api/meta/oauth/start', requireAuth, (req, res) => {
+  if (!metaEnabled()) return res.status(503).json({ error: 'Facebook & Instagram connecting is coming soon.' });
+  const state = jwt.sign({ cid: req.customer.id, purpose: 'meta_oauth' }, process.env.JWT_SECRET, { expiresIn: '15m' });
+  const params = new URLSearchParams({ client_id: process.env.META_APP_ID, redirect_uri: metaRedirectUri(), state, response_type: 'code' });
+  // Facebook Login for Business uses a configuration ID; plain Facebook
+  // Login uses a list of permissions. Either works here.
+  if (process.env.META_LOGIN_CONFIG_ID) params.set('config_id', process.env.META_LOGIN_CONFIG_ID);
+  else params.set('scope', META_SCOPES.join(','));
+  res.json({ url: `https://www.facebook.com/${META_API_VERSION}/dialog/oauth?${params}` });
+});
+
+// GET /api/meta/oauth/callback — Facebook sends the customer back here.
+app.get('/api/meta/oauth/callback', async (req, res) => {
+  const back = (result) => res.redirect(`${FRONTEND_URL}/dashboard.html?meta=${result}#gbpConnectCard`);
+  try {
+    if (req.query.error) return back('denied');
+    let payload;
+    try { payload = jwt.verify(String(req.query.state || ''), process.env.JWT_SECRET); } catch (e) { return back('expired'); }
+    if (payload.purpose !== 'meta_oauth' || !payload.cid || !metaEnabled()) return back('error');
+
+    const short = await metaGraph('oauth/access_token', { params: {
+      client_id: process.env.META_APP_ID, client_secret: process.env.META_APP_SECRET, redirect_uri: metaRedirectUri(), code: String(req.query.code || ''),
+    } });
+    const long = await metaGraph('oauth/access_token', { params: {
+      grant_type: 'fb_exchange_token', client_id: process.env.META_APP_ID, client_secret: process.env.META_APP_SECRET, fb_exchange_token: short.access_token,
+    } });
+    const userToken = long.access_token || short.access_token;
+    const me = await metaGraph('me', { token: userToken, params: { fields: 'id,name' } });
+    const pages = await metaGraph('me/accounts', { token: userToken, params: { fields: 'id,name,access_token,instagram_business_account{id,username}', limit: '100' } });
+    const list = (pages.data || []).map((p) => ({
+      id: p.id, name: p.name, token: p.access_token,
+      igId: p.instagram_business_account ? p.instagram_business_account.id : null,
+      igUsername: p.instagram_business_account ? p.instagram_business_account.username : null,
+    }));
+    if (!list.length) return back('nopages');
+
+    await pool.query(
+      `INSERT INTO meta_connections (customer_id, fb_user_id, user_token_enc, pages_enc, connected_at)
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (customer_id) DO UPDATE SET fb_user_id = EXCLUDED.fb_user_id, user_token_enc = EXCLUDED.user_token_enc,
+         pages_enc = EXCLUDED.pages_enc, connected_at = now()`,
+      [payload.cid, me.id, encryptSecret(userToken), encryptSecret(JSON.stringify(list))]
+    );
+    // One Page: pick it automatically. Several: the dashboard asks which.
+    if (list.length === 1) {
+      await metaSelectPage(payload.cid, list[0].id);
+      return back('connected');
+    }
+    return back('choose');
+  } catch (err) {
+    console.error('meta oauth callback error:', err.message);
+    return back('error');
+  }
+});
+
+async function metaGetConnection(customerId) {
+  const r = await pool.query(`SELECT * FROM meta_connections WHERE customer_id = $1`, [customerId]);
+  return r.rows[0] || null;
+}
+
+async function metaSelectPage(customerId, pageId) {
+  const conn = await metaGetConnection(customerId);
+  if (!conn) throw new Error('Connect Facebook first.');
+  const list = JSON.parse(decryptSecret(conn.pages_enc));
+  const page = list.find((p) => p.id === String(pageId));
+  if (!page) throw new Error('That Page is not on your Facebook account.');
+  await pool.query(
+    `UPDATE meta_connections SET page_id = $1, page_name = $2, page_token_enc = $3, ig_user_id = $4, ig_username = $5 WHERE customer_id = $6`,
+    [page.id, page.name, encryptSecret(page.token), page.igId, page.igUsername, customerId]
+  );
+  return page;
+}
+
+// GET /api/meta/status
+app.get('/api/meta/status', requireAuth, async (req, res) => {
+  try {
+    const conn = await metaGetConnection(req.customer.id);
+    let pages = [];
+    if (conn && !conn.page_id && conn.pages_enc) {
+      try { pages = JSON.parse(decryptSecret(conn.pages_enc)).map((p) => ({ id: p.id, name: p.name, igUsername: p.igUsername })); } catch (e) { pages = []; }
+    }
+    res.json({
+      available: metaEnabled(),
+      connected: !!(conn && conn.page_id),
+      choosing: !!(conn && !conn.page_id),
+      pages,
+      pageName: conn ? conn.page_name : null,
+      igUsername: conn ? conn.ig_username : null,
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load your Facebook connection.' });
+  }
+});
+
+// POST /api/meta/select  Body: { pageId }
+app.post('/api/meta/select', requireAuth, async (req, res) => {
+  try {
+    const page = await metaSelectPage(req.customer.id, req.body?.pageId);
+    res.json({ pageName: page.name, igUsername: page.igUsername });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// POST /api/meta/disconnect — deletes the saved tokens.
+app.post('/api/meta/disconnect', requireAuth, async (req, res) => {
+  try {
+    await pool.query(`DELETE FROM meta_connections WHERE customer_id = $1`, [req.customer.id]);
+    res.json({ disconnected: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not disconnect right now.' });
+  }
+});
+
+// POST /api/social-media-posts/:id/publish  Body: { target: 'facebook' | 'instagram' }
+// Posts one approved social post. Claims the post first so a double tap
+// can't post it twice.
+app.post('/api/social-media-posts/:id/publish', requireAuth, async (req, res) => {
+  const target = req.body?.target === 'instagram' ? 'instagram' : 'facebook';
+  const col = target === 'instagram' ? 'posted_ig_at' : 'posted_fb_at';
+  let claimed = false;
+  try {
+    if (!metaEnabled()) return res.status(503).json({ error: 'Facebook & Instagram posting is coming soon.' });
+    const found = await pool.query(
+      `SELECT smp.* FROM social_media_posts smp JOIN tracked_listings tl ON tl.id = smp.tracked_listing_id
+        WHERE smp.id = $1 AND tl.customer_id = $2`,
+      [req.params.id, req.customer.id]
+    );
+    const post = found.rows[0];
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    if (post.status !== 'approved') return res.status(400).json({ error: 'Approve the post first.' });
+    if (post[col]) return res.status(409).json({ error: `This post is already on ${target === 'instagram' ? 'Instagram' : 'Facebook'}.` });
+    const conn = await metaGetConnection(req.customer.id);
+    if (!conn || !conn.page_id) return res.status(400).json({ error: 'Connect Facebook & Instagram in Step 1B first.' });
+    if (target === 'instagram' && !conn.ig_user_id) return res.status(400).json({ error: 'Your Facebook Page has no Instagram business account linked. Link one in your Instagram settings, then reconnect.' });
+    if (target === 'instagram' && !post.image_base64) return res.status(400).json({ error: 'Instagram posts need a photo. Make a post with a photo first.' });
+
+    const claim = await pool.query(`UPDATE social_media_posts SET ${col} = now() WHERE id = $1 AND ${col} IS NULL RETURNING id`, [post.id]);
+    if (!claim.rows.length) return res.status(409).json({ error: 'This post is already being posted.' });
+    claimed = true;
+
+    const pageToken = decryptSecret(conn.page_token_enc);
+    const caption = String(post.caption || '').slice(0, 2000);
+    const imageUrl = post.image_base64 ? `${BACKEND_URL}/api/public/social-image/${post.id}.jpg?t=${socialImageToken(post.id)}` : null;
+    let resultId;
+    if (target === 'facebook') {
+      const out = imageUrl
+        ? await metaGraph(`${conn.page_id}/photos`, { method: 'POST', token: pageToken, params: { url: imageUrl, caption } })
+        : await metaGraph(`${conn.page_id}/feed`, { method: 'POST', token: pageToken, params: { message: caption } });
+      resultId = out.post_id || out.id;
+      await pool.query(`UPDATE social_media_posts SET fb_post_id = $1 WHERE id = $2`, [resultId, post.id]);
+    } else {
+      const container = await metaGraph(`${conn.ig_user_id}/media`, { method: 'POST', token: pageToken, params: { image_url: imageUrl, caption: caption.slice(0, 2200) } });
+      // Instagram processes the photo first; wait until it's ready (usually seconds).
+      for (let i = 0; i < 10; i++) {
+        const st = await metaGraph(container.id, { token: pageToken, params: { fields: 'status_code' } });
+        if (st.status_code === 'FINISHED') break;
+        if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED') throw new Error('Instagram could not process the photo.');
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      const pub = await metaGraph(`${conn.ig_user_id}/media_publish`, { method: 'POST', token: pageToken, params: { creation_id: container.id } });
+      resultId = pub.id;
+      await pool.query(`UPDATE social_media_posts SET ig_media_id = $1 WHERE id = $2`, [resultId, post.id]);
+    }
+    await aetherLog(req.customer.id, post.tracked_listing_id, `social:${post.id}`, `posted_${target}`);
+    res.json({ posted: true, target, id: resultId });
+  } catch (err) {
+    console.error(`meta publish (${target}) error:`, err.message);
+    if (claimed) await pool.query(`UPDATE social_media_posts SET ${col} = NULL WHERE id = $1`, [req.params.id]).catch(() => {});
+    const expired = err.code === 190;
+    res.status(expired ? 401 : 502).json({ error: expired ? 'Your Facebook connection expired. Tap Disconnect, then Connect again.' : `Facebook said: ${err.message}` });
+  }
+});
+
+// Meta "Data deletion request" callback. When someone removes RankHighPro
+// from their Facebook settings, Meta calls this with a signed request; we
+// delete their saved Facebook tokens and return a status link.
+function metaParseSignedRequest(signed) {
+  const [sig, payload] = String(signed || '').split('.');
+  if (!sig || !payload) return null;
+  const b64 = (s) => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  const expected = crypto.createHmac('sha256', process.env.META_APP_SECRET || '').update(payload).digest();
+  const given = b64(sig);
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
+  try { return JSON.parse(b64(payload).toString('utf8')); } catch (e) { return null; }
+}
+app.post('/api/meta/data-deletion', express.urlencoded({ extended: false }), async (req, res) => {
+  try {
+    const data = metaParseSignedRequest(req.body && req.body.signed_request);
+    if (!data || !data.user_id) return res.status(400).json({ error: 'invalid request' });
+    await pool.query(`DELETE FROM meta_connections WHERE fb_user_id = $1`, [String(data.user_id)]);
+    const code = crypto.createHash('sha256').update(`del:${data.user_id}:${Date.now()}`).digest('hex').slice(0, 16);
+    res.json({ url: `${FRONTEND_URL}/data-deletion.html?code=${code}`, confirmation_code: code });
+  } catch (err) {
+    console.error('meta data deletion error:', err.message);
+    res.status(500).json({ error: 'server error' });
+  }
+});
+app.post('/api/meta/deauthorize', express.urlencoded({ extended: false }), async (req, res) => {
+  const data = metaParseSignedRequest(req.body && req.body.signed_request);
+  if (data && data.user_id) await pool.query(`DELETE FROM meta_connections WHERE fb_user_id = $1`, [String(data.user_id)]).catch(() => {});
+  res.json({ ok: true });
+});
+
+
+// ---------------------------------------------------------------------------
+// FREE TRIAL REMINDER — 3 days before a no-card trial ends, email the
+// customer once with a one-tap login to add a card. Customers who already
+// added a card get nothing. 10:07 AM US Central daily.
+// ---------------------------------------------------------------------------
+async function stripeCustomerHasCard(stripeCustomerId) {
+  try {
+    const c = await stripe.customers.retrieve(stripeCustomerId);
+    if (c && c.invoice_settings && c.invoice_settings.default_payment_method) return true;
+    const pms = await stripe.paymentMethods.list({ customer: stripeCustomerId, limit: 1 });
+    return !!(pms.data && pms.data.length);
+  } catch (e) {
+    return true; // if Stripe can't be reached, don't nag
+  }
+}
+
+async function runTrialReminders() {
+  if (!process.env.RESEND_API_KEY) return;
+  try {
+    const r = await pool.query(
+      `SELECT id, email, first_name, stripe_customer_id, trial_ends_at FROM customers
+        WHERE status = 'active' AND trial_ends_at > now() AND trial_ends_at < now() + interval '3 days'
+          AND trial_reminder_sent_at IS NULL AND stripe_customer_id IS NOT NULL AND email LIKE '%@%'`
+    );
+    for (const c of r.rows) {
+      try {
+        if (await stripeCustomerHasCard(c.stripe_customer_id)) {
+          await pool.query(`UPDATE customers SET trial_reminder_sent_at = now() WHERE id = $1`, [c.id]);
+          continue;
+        }
+        const token = crypto.randomBytes(32).toString('hex');
+        await pool.query(`INSERT INTO magic_tokens (email, token, expires_at) VALUES ($1, $2, $3)`, [c.email, token, new Date(Date.now() + 48 * 60 * 60 * 1000)]);
+        const link = `${BACKEND_URL}/api/auth/verify?token=${token}`;
+        const day = new Date(c.trial_ends_at).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+        await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            from: process.env.RESEND_FROM_EMAIL || 'RankHighPro <onboarding@resend.dev>',
+            to: c.email,
+            subject: 'Your RankHighPro free trial ends ' + day,
+            html: `<div style="font-family:Arial,Helvetica,sans-serif; max-width:520px; margin:0 auto; padding:20px; color:#12212E;">
+              <p style="font-size:16px; line-height:1.6; margin:0 0 12px;">Hi${c.first_name ? ' ' + htmlEsc(c.first_name) : ''},</p>
+              <p style="font-size:16px; line-height:1.6; margin:0 0 12px;">Your RankHighPro free trial ends <strong>${day}</strong>. To keep your daily ranking checks, Google posts and Aether's daily plan going, add a card before then.</p>
+              <p style="font-size:16px; line-height:1.6; margin:0 0 18px;">If you don't, your trial simply ends and you're never charged.</p>
+              <p style="margin:0 0 18px;"><a href="${link}" style="display:inline-block; background:#F04800; color:#ffffff; text-decoration:none; font-weight:bold; font-size:16px; padding:14px 26px; border-radius:10px;">Open my dashboard</a></p>
+              <p style="font-size:14px; line-height:1.5; color:#666; margin:0;">On your dashboard, tap <strong>Add a card to keep RankHighPro</strong> at the top.</p>
+            </div>`,
+          }),
+        });
+        await pool.query(`UPDATE customers SET trial_reminder_sent_at = now() WHERE id = $1`, [c.id]);
+      } catch (e) {
+        console.error(`trial reminder failed for customer ${c.id}:`, e.message);
+      }
+    }
+  } catch (err) {
+    console.error('trial reminders error:', err.message);
+  }
+}
+cron.schedule('7 10 * * *', runTrialReminders, { timezone: 'America/Chicago' });
+
+// GET /api/trial/status — for the dashboard's trial banner.
+app.get('/api/trial/status', requireAuth, async (req, res) => {
+  try {
+    const r = await pool.query(`SELECT trial_ends_at, stripe_customer_id FROM customers WHERE id = $1 AND trial_ends_at > now()`, [req.customer.id]);
+    if (!r.rows[0]) return res.json({ inTrial: false });
+    const hasCard = r.rows[0].stripe_customer_id ? await stripeCustomerHasCard(r.rows[0].stripe_customer_id) : false;
+    res.json({ inTrial: true, trialEndsAt: r.rows[0].trial_ends_at, hasCard, caps: TRIAL_CAPS, maxBusinesses: TRIAL_MAX_BUSINESSES });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load your trial.' });
   }
 });
 
